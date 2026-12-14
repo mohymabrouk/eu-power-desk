@@ -7,7 +7,7 @@ Research project: point-in-time EU power data, day-ahead price forecasts and bat
 ```powershell
 uv sync                                   # create .venv from uv.lock
 copy .env.example .env                    # then fill in the keys
-uv run --env-file .env python -m eu_power_desk.<module>
+uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf
 ```
 
 ## Layout
