@@ -7,7 +7,8 @@ Research project: point-in-time EU power data, day-ahead price forecasts and bat
 ```powershell
 uv sync                                   # create .venv from uv.lock
 copy .env.example .env                    # then fill in the keys
-uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf
+uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf, calendars, zones
+uv run pytest                             # logic tests; data contracts run only where data/ exists
 ```
 
 ## Layout
@@ -16,9 +17,12 @@ uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crossche
 |---|---|
 | `docs/` | Requirements and design notes (local only, git-ignored) |
 | `src/eu_power_desk/` | Code |
+| `tests/` | Logic tests (run on every push) and data contracts (local only) |
 | `data/` | Downloaded and derived data (git-ignored) |
 
 ## Data and licences
 
 - **Weather:** © 2024–2026 ECMWF. Based on data and products of the European Centre for Medium-Range Weather Forecasts (ECMWF), licensed under CC BY 4.0. Changes: cropped to Europe and aggregated per bidding zone.
+- **Bidding-zone shapes:** from entsoe-py (MIT): Natural Earth (public domain) for single-zone countries; NO2 contains data under the Norwegian licence for Open Government data (NLOD) 2.0 made available by NVE; SE3/SE4 drawn by the entsoe-py authors from Svenska kraftnät's zone map.
+- **Holidays:** the `holidays` Python package (MIT).
 - **ENTSO-E prices and regelleistung.net FCR results** are for private use. They are never committed; only forecasts and aggregated scores are published.
