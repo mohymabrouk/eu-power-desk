@@ -1,0 +1,2 @@
+# Stamped files must have the same bytes on every checkout (no line-ending conversion), or their hashes change.
+prereg/** -text
