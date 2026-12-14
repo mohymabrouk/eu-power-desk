@@ -14,6 +14,7 @@ dependencies = [
     "openpyxl>=3.1.5",
     "pandas>=3.1.2",
     "pyarrow>=26.0.1",
+    "scipy>=1.18.1",
     "shapely>=2.2.0",
 ]
 

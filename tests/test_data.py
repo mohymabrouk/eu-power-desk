@@ -1,12 +1,13 @@
 """Data contracts on the real tables in data/. They run locally only: data/ is never in git,
 so on GitHub every test here is skipped."""
 
-from datetime import timedelta
+from datetime import date, timedelta
 
+import numpy as np
 import pandas as pd
 import pytest
 
-from eu_power_desk import entsoe
+from eu_power_desk import a0, entsoe, scoring
 from eu_power_desk.calendars import day_hours
 from eu_power_desk.common import DATA, berlin_ts
 
@@ -64,3 +65,77 @@ def test_grid_mask_contract():
     df = table("zones", "grid_mask.parquet")
     assert not df.duplicated(["lat", "lon"]).any()
     assert df.groupby("zone").size().min() >= 50 and df["zone"].nunique() == 10
+
+
+# ---------------------------------------------------------------- A0 validation forecasts
+
+def test_a0_forecast_contract():
+    fc = table("forecasts", "a0_validation.parquet")
+    prices = table("entsoe", "da_price.parquet")
+    days = scoring.days_between(*scoring.VALIDATION)
+    assert set(fc["delivery_date"]) == set(days)  # validation only: nothing from the test window
+    assert a0.checks(fc, prices, days) == []
+
+
+def a0_by_hand(prices: pd.DataFrame, d, lag: int) -> np.ndarray:
+    """Independent, slow re-implementation of A0 with string clock keys, for cross-checking."""
+    decision = pd.Timestamp(f"{d - timedelta(days=1)} 11:30", tz="Europe/Berlin").tz_convert("UTC")
+    known = prices[prices["available_ts"] <= decision]
+    keys = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 15, 30, 45)]
+
+    def clock(day):
+        rows = known[known["delivery_date"] == day]
+        if rows.empty:
+            return None
+        seen = {}
+        for ts, res, v in zip(rows["event_ts"], rows["resolution_min"], rows["price_eur_mwh"]):
+            for k in range(res // 15):
+                seen.setdefault((ts + pd.Timedelta(minutes=15 * k)).tz_convert("Europe/Berlin").strftime("%H:%M"),
+                                []).append(v)
+        out, last = {}, None
+        for key in keys:
+            last = float(np.mean(seen[key])) if key in seen else last
+            out[key] = last
+        return out
+
+    src = clock(d - timedelta(days=lag))
+    errors = {key: [] for key in keys}
+    for k in range(1, 29):
+        w = d - timedelta(days=k)
+        now, before = clock(w), clock(w - timedelta(days=lag))
+        if now and before:
+            for key in keys:
+                errors[key].append(now[key] - before[key])
+    target = pd.date_range(pd.Timestamp(f"{d}", tz="Europe/Berlin"),
+                           pd.Timestamp(f"{d + timedelta(days=1)}", tz="Europe/Berlin"), freq="15min", inclusive="left")
+    return np.array([src[t.strftime("%H:%M")] + np.quantile(errors[t.strftime("%H:%M")], scoring.G21) for t in target])
+
+
+def test_a0_matches_independent_reimplementation():
+    fc = table("forecasts", "a0_validation.parquet")
+    prices = table("entsoe", "da_price.parquet")
+    rng = np.random.default_rng(0)
+    zones = sorted(fc["zone"].unique())
+    days = scoring.days_between(*scoring.VALIDATION)
+    picks = [(z, days[i]) for z, i in zip(rng.choice(zones, 20), rng.integers(0, len(days), 20))]
+    picks += [("DE-LU", date(2025, 10, 1)), ("FR", date(2025, 10, 26)), ("SE4", date(2025, 11, 2))]  # edges
+    for zone, d in picks:
+        zp = prices[prices["zone"] == zone]
+        for model, lag in a0.LAGS.items():
+            got = fc[(fc["zone"] == zone) & (fc["delivery_date"] == d) & (fc["model"] == model)]
+            got = got.sort_values("event_ts")[scoring.QCOLS].to_numpy()
+            assert np.allclose(got, a0_by_hand(zp, d, lag), atol=1e-9), (zone, d, model)
+
+
+def test_a0_reported_crps_recomputed_by_hand():
+    fc = table("forecasts", "a0_validation.parquet")
+    summary = table("scores", "a0_validation_summary.parquet").set_index(["zone", "model"])
+    prices = table("entsoe", "da_price.parquet")[["zone", "event_ts", "price_eur_mwh"]]
+    df = fc[fc["zone"] == "NL"].merge(prices, on=["zone", "event_ts"])
+    taus, q, y = scoring.G21, df[scoring.QCOLS].to_numpy(), df["price_eur_mwh"].to_numpy()
+    for model in a0.LAGS:
+        sel = (df["model"] == model).to_numpy()
+        integrand = np.array([[(yi - qk) * (t - (yi < qk)) for qk, t in zip(row, taus)] for yi, row in zip(y[sel], q[sel])])
+        per_qh = 2 * np.trapezoid(integrand, taus, axis=1)  # trapezoid rule over tau, written out independently
+        daily = pd.Series(per_qh).groupby(df.loc[sel, "delivery_date"].to_numpy()).mean()
+        assert daily.mean() == pytest.approx(summary.loc[("NL", model), "crps"], rel=1e-9)
