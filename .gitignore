@@ -17,3 +17,7 @@ notes/
 
 #Planning docs (contain local paths)
 docs/
+
+# AI context files (local only)
+CLAUDE.md
+context.md
