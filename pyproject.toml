@@ -5,18 +5,22 @@ description = "Point-in-time EU power data, price forecasts and battery bidding 
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "chronos-forecasting>=3.0.0",
     "eccodes>=2.50.1",
     "entsoe-py>=1.0.0",
     "holidays>=0.110",
     "httpx>=0.29.0",
+    "lightgbm>=4.7.0",
     "lxml>=6.2.1",
     "numpy>=2.5.5",
     "openpyxl>=3.1.5",
     "opentimestamps>=0.5.0",
     "pandas>=3.1.2",
     "pyarrow>=26.0.1",
+    "scikit-learn>=1.10.0",
     "scipy>=1.18.1",
     "shapely>=2.2.0",
+    "torch>=2.15.0",
 ]
 
 [build-system]
@@ -30,3 +34,12 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# CPU-only torch everywhere (Chronos-2 inference runs on CPU; PyPI's Linux wheel pulls ~3 GB of CUDA libraries)
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
