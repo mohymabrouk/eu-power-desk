@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[oc]
+.venv/
+build/
+dist/
+*.egg-info/
+
+# Secrets
+.env
+
+# Data: ENTSO-E prices and FCR results are private-use only, so nothing under data/ is committed
+data/
+
+# Personal notes (contain names and local paths)
+notes/
+
+#Planning docs (contain local paths)
+docs/
