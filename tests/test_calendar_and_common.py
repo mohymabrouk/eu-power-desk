@@ -37,3 +37,12 @@ def test_calendar_table():
 def test_redact_hides_token():
     text = redact("https://web-api.tp.entsoe.eu/api?securityToken=abc-123&documentType=A44")
     assert "abc-123" not in text and "documentType=A44" in text
+
+
+def test_redact_hides_telegram_tokens():
+    fake = "123456789:AAH" + "x" * 32  # shape of a bot token, not a real one
+    url = redact(f"ConnectError for https://api.telegram.org/bot{fake}/sendMessage")
+    assert fake not in url and "/bot***/sendMessage" in url
+    bare = redact(f"token {fake} rejected")
+    assert fake not in bare and "rejected" in bare
+    assert redact("2026-12-14 10:15:30 price 12:34") == "2026-12-14 10:15:30 price 12:34"  # times are not tokens

@@ -23,7 +23,11 @@ BERLIN = ZoneInfo("Europe/Berlin")
 USER_AGENT = "eu-power-desk-research/0.1"
 # Decision times per stage, Berlin wall clock on D-1. FCR 07:30 vs 07:45 is still open (docs disagree).
 DECISIONS = {"FCR": (7, 30), "DA": (11, 30)}
-_SECRET_PARAMS = re.compile(r"(securityToken=)[^&\s]+")
+_SECRETS = (
+    re.compile(r"(securityToken=)[^&\s]+"),  # ENTSO-E key in URLs
+    re.compile(r"(/bot)\d+:[A-Za-z0-9_-]+"),  # Telegram bot token in API URLs
+    re.compile(r"()\b\d{6,}:[A-Za-z0-9_-]{30,}"),  # a bare Telegram bot token
+)
 
 
 def env(name: str) -> str:
@@ -40,7 +44,10 @@ def env(name: str) -> str:
 
 
 def redact(text: str) -> str:
-    return _SECRET_PARAMS.sub(r"\1***", text)
+    """Text with API keys and bot tokens masked; use on every URL or error message before logging it."""
+    for pattern in _SECRETS:
+        text = pattern.sub(r"\1***", text)
+    return text
 
 
 def now_utc() -> datetime:

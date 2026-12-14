@@ -141,6 +141,14 @@ def parse_file(path: Path, value_tag: str) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
+def latest_revision(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per series and period (the highest revision), with the Berlin delivery date."""
+    key = ["zone", "classification_seq", "contract_type", "resolution_min", "event_ts"]
+    df = df.sort_values(key + ["revision_number"]).drop_duplicates(key, keep="last").reset_index(drop=True)
+    df["delivery_date"] = df["event_ts"].dt.tz_convert(BERLIN).dt.date
+    return df
+
+
 def build(kind: str) -> pd.DataFrame:
     frames = []
     for zone, eic in ZONES.items():
@@ -148,10 +156,7 @@ def build(kind: str) -> pd.DataFrame:
             df = parse_file(path, VALUE_TAG[kind])
             if not df.empty:
                 frames.append(df.assign(zone=zone, eic=eic))
-    df = pd.concat(frames, ignore_index=True)
-    key = ["zone", "classification_seq", "contract_type", "resolution_min", "event_ts"]
-    df = df.sort_values(key + ["revision_number"]).drop_duplicates(key, keep="last").reset_index(drop=True)
-    df["delivery_date"] = df["event_ts"].dt.tz_convert(BERLIN).dt.date
+    df = latest_revision(pd.concat(frames, ignore_index=True))
     now = pd.Timestamp(now_utc())
     df["ingested_ts"] = now
     if kind == "price":
@@ -180,10 +185,11 @@ SDAC = {("", "A01"), ("1", "A01")}
 NOT_SDAC = {("2", "A01")}
 
 
-def select_sdac(df: pd.DataFrame, log) -> pd.DataFrame:
+def select_sdac(df: pd.DataFrame, log, start: date = START) -> pd.DataFrame:
     """One SDAC price per (zone, event_ts) in EUR, hourly before 2025-10-01 and 15-min after.
 
     Fails on series combinations it does not know, and on any day whose length is wrong.
+    `start` is the first day of the requested window (for the missing-days report).
     """
     combos = set(zip(df["classification_seq"], df["contract_type"]))
     unknown = {c for c in combos if c not in SDAC | NOT_SDAC and c[1] != "A07"}
@@ -216,7 +222,7 @@ def select_sdac(df: pd.DataFrame, log) -> pd.DataFrame:
         raise RuntimeError(f"SDAC days with the wrong number of rows:\n{bad.head(10)}")
     log.info("REPORT SDAC: collapsed %d quarter-hour rows to hourly; %d rows kept", int(pre.sum()), len(df))
     for zone, g in df.groupby("zone"):
-        cal = pd.date_range(START, g["delivery_date"].max(), freq="D").date
+        cal = pd.date_range(start, g["delivery_date"].max(), freq="D").date
         gaps = sorted(str(d) for d in set(cal) - set(g["delivery_date"]))
         log.info("REPORT SDAC %-5s %s -> %s  days=%d  missing=%d %s", zone, g["delivery_date"].min(),
                  g["delivery_date"].max(), g["delivery_date"].nunique(), len(gaps), gaps[:5])

@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 from scipy import stats
 
+from conftest import write_ots
 from eu_power_desk import scoring
 from eu_power_desk.a0 import target_index
 from eu_power_desk.scoring import G21, QCOLS
@@ -181,10 +182,23 @@ def test_test_window_is_locked(monkeypatch, tmp_path):
     scoring.assert_test_locked([date(2025, 10, 1), date(2026, 2, 28), date(2026, 12, 15)])  # validation, live
     with pytest.raises(RuntimeError, match="pre-registration"):
         scoring.assert_test_locked([date(2026, 2, 28), date(2026, 3, 1)])
-    stamp = tmp_path / "v1.yaml.ots"
-    stamp.write_bytes(b"stamp")
-    monkeypatch.setattr(scoring, "PREREG_STAMP", stamp)
-    scoring.assert_test_locked([date(2026, 3, 1)])
+
+    prereg = tmp_path / "v1.yaml"
+    prereg.write_text("status: FROZEN\n", encoding="utf-8")
+    monkeypatch.setattr(scoring, "PREREG", prereg)
+    with pytest.raises(RuntimeError, match="missing"):  # no proof at all
+        scoring.assert_test_locked([date(2026, 3, 1)])
+    (tmp_path / "v1.yaml.ots").write_bytes(b"not a proof")
+    with pytest.raises(RuntimeError, match="invalid"):
+        scoring.assert_test_locked([date(2026, 3, 1)])
+    write_ots(prereg, height=None)  # submitted but not yet in a Bitcoin block
+    with pytest.raises(RuntimeError, match="pending"):
+        scoring.assert_test_locked([date(2026, 3, 1)])
+    write_ots(prereg)
+    scoring.assert_test_locked([date(2026, 3, 1)])  # confirmed: open
+    prereg.write_text("status: FROZEN\nedited after the stamp\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="changed after stamping"):
+        scoring.assert_test_locked([date(2026, 3, 1)])
 
 
 def synthetic_case():

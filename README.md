@@ -11,12 +11,24 @@ uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crossche
 uv run pytest                             # logic tests; data contracts run only where data/ exists
 ```
 
+Stamping and live jobs (needs `openssl`; Git for Windows ships one):
+
+```powershell
+uv run python -m eu_power_desk.stamp FILE             # RFC 3161 tokens (freeTSA, DigiCert, Sectigo) + OpenTimestamps
+uv run python -m eu_power_desk.stamp --verify FILE    # check the tokens and the Bitcoin proof
+uv run python -m eu_power_desk.daily JOB              # prices | load | fcr | forecast | score (times in daily.py)
+```
+
+`prereg/v1.yaml` is the pre-registration template. It stays a draft until the validation work is done; the test
+window opens only after its OpenTimestamps proof is in a Bitcoin block.
+
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `docs/` | Requirements and design notes (local only, git-ignored) |
 | `src/eu_power_desk/` | Code |
+| `prereg/` | Pre-registration (hypotheses, tests, kill criteria), stamped before the test run |
 | `tests/` | Logic tests (run on every push) and data contracts (local only) |
 | `data/` | Downloaded and derived data (git-ignored) |
 

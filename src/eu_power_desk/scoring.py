@@ -11,7 +11,7 @@ With lag 0 and no HLN, `dm_test` equals epftoolbox's multivariate DM; `gw_test` 
 (both checked in tests/test_scoring.py against numbers produced by epftoolbox itself).
 
 Every model is compared on the same days: days where any model or the actual price is incomplete are
-dropped and listed. The test window is locked until the pre-registration stamp exists.
+dropped and listed. The test window is locked until the pre-registration stamp is in a Bitcoin block.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from . import stamp
 from .calendars import day_hours
 from .common import ROOT
 
@@ -31,7 +32,7 @@ INTERVALS = {"PI80": ("q10", "q90", 0.80), "PI90": ("q05", "q95", 0.90)}
 
 VALIDATION = (date(2025, 10, 1), date(2026, 2, 28))
 TEST = (date(2026, 3, 1), date(2026, 11, 30))
-PREREG_STAMP = ROOT / "prereg" / "v1.yaml.ots"
+PREREG = ROOT / "prereg" / "v1.yaml"  # unlocks the test window once its .ots proof is in a Bitcoin block
 
 
 def days_between(first: date, last: date) -> list[date]:
@@ -39,12 +40,15 @@ def days_between(first: date, last: date) -> list[date]:
 
 
 def assert_test_locked(days) -> None:
-    """Refuse any test-window day until the pre-registration stamp exists (the test is run once, after it)."""
+    """Refuse any test-window day until the pre-registration is stamped and the stamp is in a Bitcoin block.
+
+    The proof (prereg/v1.yaml.ots) must commit to the file as it is now; the test is then run once."""
     hit = sorted({d for d in days if TEST[0] <= d <= TEST[1]})
-    if hit and not PREREG_STAMP.exists():
+    if hit and not stamp.confirmed_height(PREREG):
         raise RuntimeError(
             f"{len(hit)} test-window day(s) requested ({hit[0]} .. {hit[-1]}) but the pre-registration "
-            f"stamp {PREREG_STAMP.relative_to(ROOT)} does not exist yet"
+            f"{PREREG.name} has no Bitcoin-confirmed OpenTimestamps proof ({PREREG.name}.ots: "
+            f"{stamp.ots_status(PREREG)})"
         )
 
 

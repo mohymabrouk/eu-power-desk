@@ -221,3 +221,32 @@ def test_features_match_independent_computation():
                         expected[ts + pd.Timedelta(minutes=15 * k)] = v
             want = np.array([expected.get(ts, np.nan) for ts in got["event_ts"]], dtype=float)
             assert np.allclose(got["load_fc"], want, equal_nan=True), (zone, d, stage, "load")
+
+
+def test_live_prices_agree_with_backfill_and_were_seen_after_publication():
+    live = table("live", "price.parquet")
+    back = table("entsoe", "da_price.parquet")
+    assert live["pit_quality"].eq("live_logged").all() and live["available_ts"].eq(live["ingested_ts"]).all()
+    per_day = live.drop_duplicates(["zone", "event_ts"]).groupby(["zone", "delivery_date", "resolution_min"]).size()
+    per_day = per_day.rename("n").reset_index()
+    assert (per_day["n"] == expected_rows(per_day["delivery_date"], per_day["resolution_min"])).all()
+    # A live row cannot have been seen before the auction result could exist (gate 12:00 Berlin on D-1).
+    gate = live["delivery_date"].map(lambda d: pd.Timestamp(berlin_ts(d - timedelta(days=1), 12)))
+    assert (live["available_ts"] > gate).all()
+    both = live.merge(back[["zone", "event_ts", "price_eur_mwh"]], on=["zone", "event_ts"], suffixes=("", "_back"))
+    assert len(both) and np.allclose(both["price_eur_mwh"], both["price_eur_mwh_back"])
+
+
+def test_live_decision_log_matches_files_and_tokens():
+    from eu_power_desk import daily, stamp
+    if not (DATA / "live" / "decision_log.csv").exists():
+        pytest.skip("no local data: decision_log.csv")
+    dl = daily.read_log()
+    for _, r in dl.iterrows():
+        path = DATA / "live" / r["file"]
+        assert stamp.sha256_file(path) == r["sha256"]
+        fc = daily.read_forecast(path)
+        assert (fc["inputs_available_max"] < pd.Timestamp(r["deadline"])).all()
+        tokens = stamp.verify_tokens(path)  # raises if any token does not verify
+        assert sorted(tokens) == sorted(str(r["tsa_ok"]).split("+"))
+        assert bool(r["on_time"]) == (min(tokens.values()) < pd.Timestamp(r["deadline"]))

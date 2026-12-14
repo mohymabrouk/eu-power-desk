@@ -162,7 +162,7 @@ def test_late_publication_is_not_used():
     assert (p["avail_prices"] < p["decision_ts"]).all()
 
 
-def test_load_refuses_the_test_window(tmp_path, monkeypatch):
+def test_load_refuses_the_test_window(tmp_path, request):
     days = [date(2026, 2, 27), date(2026, 3, 2)]
     prices = make_prices(date(2026, 2, 1), date(2026, 3, 2))
     path = tmp_path / "panel.parquet"
@@ -171,7 +171,5 @@ def test_load_refuses_the_test_window(tmp_path, monkeypatch):
     assert set(v["delivery_date"]) == {date(2026, 2, 27)}
     with pytest.raises(RuntimeError, match="pre-registration"):
         features.load(("validation", "test"), "DA", path)
-    stamp = tmp_path / "v1.yaml.ots"
-    stamp.write_bytes(b"stamp")
-    monkeypatch.setattr(scoring, "PREREG_STAMP", stamp)
+    request.getfixturevalue("unlocked_test_window")
     assert set(features.load(("test",), "DA", path)["delivery_date"]) == {date(2026, 3, 2)}

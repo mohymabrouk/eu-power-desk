@@ -18,7 +18,7 @@ Label: y = price of the quarter-hour, public 13:00 D-1, after both decisions. Ne
 Leakage control: every input is selected with available_ts < decision_ts; each feature group keeps the latest
 available_ts it used (avail_* columns, see GROUPS); check_leakage() raises LeakageError if any of them is not
 before decision_ts, or if a feature has a value without provenance. build() always runs it, load() too.
-load() refuses test-window rows until the pre-registration stamp exists.
+load() refuses test-window rows until the pre-registration stamp is in a Bitcoin block.
 
 Run: uv run python -m eu_power_desk.features   -> data/features/panel_noweather.parquet (delivery days from 2024-03-07)
 """
