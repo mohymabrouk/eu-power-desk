@@ -33,7 +33,9 @@ def test_da_price_contract():
     assert (per_day["n"] == expected_rows(per_day["delivery_date"], per_day["resolution_min"])).all()
     early = per_day["delivery_date"] < entsoe.SDAC_15MIN
     assert per_day.loc[early, "resolution_min"].eq(60).all() and per_day.loc[~early, "resolution_min"].eq(15).all()
-    assert df["currency"].eq("EUR").all() and df["price_eur_mwh"].between(-500, 4000).all()
+    assert df["currency"].eq("EUR").all()
+    limits = df["delivery_date"].map({d: entsoe.price_limits(d) for d in df["delivery_date"].unique()})
+    assert df["price_eur_mwh"].between(limits.str[0], limits.str[1]).all()
     assert set(zip(df["classification_seq"], df["contract_type"])) <= entsoe.SDAC
 
 

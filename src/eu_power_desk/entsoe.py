@@ -177,6 +177,21 @@ def build(kind: str) -> pd.DataFrame:
 
 
 SDAC_15MIN = date(2025, 10, 1)  # first delivery day of 15-min SDAC
+# SDAC harmonised clearing-price limits by first delivery day (HMMCP methodology, CACM Art. 41; current text:
+# ACER Decision 02/2026 of 2026-02-04, Annex I: reference +4000 / -500, max +500 EUR/MWh or min -100 EUR/MWh when
+# 70 % of the limit is crossed in 2+ MTUs on 2+ days within 30 days, applied after a 28-day transition).
+# +4000 from trading day 2022-05-10 (SDAC note 2022-04-11, after FR 2,987.78 on 2022-04-04);
+# -600 from delivery day 2026-05-29 (SDAC note 2026-05-07, after 2026-04-26 and 2026-05-01). No later change found
+# as of 2026-12-14. Pre-coupling local auctions (e.g. HU before 2021-06) are assumed to have used the same limits.
+PRICE_MAX = {date(2018, 10, 1): 3000.0, date(2022, 5, 11): 4000.0}
+PRICE_MIN = {date(2018, 10, 1): -500.0, date(2026, 5, 29): -600.0}
+
+
+def price_limits(d: date) -> tuple[float, float]:
+    """(minimum, maximum) SDAC clearing price in EUR/MWh for delivery day d."""
+    lo = [v for start, v in sorted(PRICE_MIN.items()) if start <= d][-1]
+    hi = [v for start, v in sorted(PRICE_MAX.items()) if start <= d][-1]
+    return lo, hi
 # (classificationSequence, contract type) of the SDAC series, checked against Energy-Charts on 2026-12-14:
 # DE-LU and AT publish it as seq 1; every other zone publishes one unnumbered series.
 SDAC = {("", "A01"), ("1", "A01")}
@@ -260,8 +275,10 @@ def report(kind: str, df: pd.DataFrame, problems: dict[str, str], log) -> None:
             log.info("REPORT     series seq=%-2s res=%-2d contract=%s curve=%s  %s -> %s  (%d days)",
                      seq or "-", res, contract or "-", curve, row["min"], row["max"], row["nunique"])
     if kind == "price":
-        out = df[(df[value] < -500) | (df[value] > 4000)]
-        log.info("REPORT price rows outside -500..4000 EUR/MWh (bounds still to pin): %d", len(out))
+        limits = df["delivery_date"].map({d: price_limits(d) for d in df["delivery_date"].unique()})
+        lo, hi = limits.str[0], limits.str[1]
+        out = df[(df[value] < lo) | (df[value] > hi)]
+        log.info("REPORT price rows outside the SDAC clearing-price limits of their day: %d", len(out))
     if len(bad):
         log.info("REPORT first wrong-length series-days:\n%s", bad.head(15).to_string(index=False))
     log.info("REPORT %s requests without data: %s", kind, problems or "none")

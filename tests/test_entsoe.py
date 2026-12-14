@@ -89,3 +89,15 @@ def test_sdac_rejects_different_quarter_hours_before_the_switch():
 def test_sdac_rejects_a_short_day():
     with pytest.raises(RuntimeError, match="wrong number of rows"):
         entsoe.select_sdac(day_rows(DAY, 15, 50).iloc[:95], LOG)
+
+
+@pytest.mark.parametrize("day, limits", [
+    (date(2021, 1, 1), (-500, 3000)),
+    (date(2022, 5, 10), (-500, 3000)),  # traded on 2022-05-09, before the +4000 cap
+    (date(2022, 5, 11), (-500, 4000)),
+    (date(2026, 5, 28), (-500, 4000)),
+    (date(2026, 5, 29), (-600, 4000)),  # first delivery day with the -600 floor
+    (date(2026, 12, 15), (-600, 4000)),
+])
+def test_sdac_price_limits_by_delivery_day(day, limits):
+    assert entsoe.price_limits(day) == limits
