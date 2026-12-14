@@ -21,6 +21,8 @@ DATA = ROOT / "data"
 UTC = timezone.utc
 BERLIN = ZoneInfo("Europe/Berlin")
 USER_AGENT = "eu-power-desk-research/0.1"
+# Decision times per stage, Berlin wall clock on D-1. FCR 07:30 vs 07:45 is still open (docs disagree).
+DECISIONS = {"FCR": (7, 30), "DA": (11, 30)}
 _SECRET_PARAMS = re.compile(r"(securityToken=)[^&\s]+")
 
 

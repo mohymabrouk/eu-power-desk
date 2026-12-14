@@ -27,7 +27,7 @@ import eccodes
 import numpy as np
 import pandas as pd
 
-from .common import DATA, UTC, Fetcher, berlin_ts, now_utc, setup_logging, write_parquet
+from .common import DATA, DECISIONS, UTC, Fetcher, berlin_ts, now_utc, setup_logging, write_parquet
 
 BUCKET = "ecmwf-open-data"
 GCS = f"https://storage.googleapis.com/{BUCKET}"
@@ -44,8 +44,8 @@ def stage_runs(delivery: date):
     """(stage, run_date, cycle, steps, decision_ts) for the two bids on `delivery`."""
     d1 = delivery - timedelta(days=1)
     return [
-        ("FCR", delivery - timedelta(days=2), 12, list(range(33, 61, 3)), berlin_ts(d1, 7, 30)),
-        ("DA", d1, 0, list(range(21, 49, 3)), berlin_ts(d1, 11, 30)),
+        ("FCR", delivery - timedelta(days=2), 12, list(range(33, 61, 3)), berlin_ts(d1, *DECISIONS["FCR"])),
+        ("DA", d1, 0, list(range(21, 49, 3)), berlin_ts(d1, *DECISIONS["DA"])),
     ]
 
 

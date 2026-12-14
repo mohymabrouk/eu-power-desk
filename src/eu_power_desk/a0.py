@@ -30,8 +30,10 @@ import pandas as pd
 
 from . import scoring
 from .calendars import day_hours
-from .common import BERLIN, DATA, berlin_ts, setup_logging, write_parquet
+from .common import DATA, setup_logging, write_parquet
+from .features import decision_ts, slot_matrix, slots, target_index  # noqa: F401 (part of a0's interface)
 from .scoring import G21, QCOLS
+
 
 def epf_lag(d: date) -> int:
     """Standard EPF naive: D-7 on Monday, Saturday and Sunday, D-1 on Tuesday to Friday."""
@@ -42,27 +44,6 @@ MODELS = {"A0": 7, "A0_EPF": epf_lag, "NAIVE_D1": 1}  # lag in days, or a rule g
 REFERENCES = ["A0", "A0_EPF"]  # reported floors; skill and DM are shown against both
 WINDOW = 28  # days of past errors behind the quantiles
 MIN_WINDOW = 21  # fewer usable error days than this -> no forecast for that zone-day
-DECISION = (11, 30)  # Berlin time on D-1
-
-
-def decision_ts(d: date) -> pd.Timestamp:
-    return pd.Timestamp(berlin_ts(d - timedelta(days=1), *DECISION))
-
-
-def slots(ts: pd.Series | pd.DatetimeIndex) -> np.ndarray:
-    local = pd.DatetimeIndex(ts).tz_convert(BERLIN)
-    return np.asarray(local.hour * 4 + local.minute // 15)
-
-
-def slot_matrix(prices: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
-    """One zone's prices as (days x 96 clock slots), and each day's availability (its latest available_ts)."""
-    p = prices[["event_ts", "resolution_min", "price_eur_mwh", "available_ts"]].reset_index(drop=True)
-    p = p.loc[p.index.repeat(p["resolution_min"] // 15)]  # hourly rows -> 4 quarter-hours
-    p = p.assign(event_ts=p["event_ts"] + pd.to_timedelta(p.groupby(level=0).cumcount() * 15, unit="min"))
-    p = p.assign(day=p["event_ts"].dt.tz_convert(BERLIN).dt.date, slot=slots(p["event_ts"]))
-    m = p.pivot_table(index="day", columns="slot", values="price_eur_mwh", aggfunc="mean")
-    m = m.reindex(columns=range(96)).ffill(axis=1)
-    return m, p.groupby("day")["available_ts"].max()
 
 
 def forecast_day(m: pd.DataFrame, avail: pd.Series, d: date, lag):
@@ -72,7 +53,7 @@ def forecast_day(m: pd.DataFrame, avail: pd.Series, d: date, lag):
     def source(day: date) -> date:
         return day - timedelta(days=lag(day) if callable(lag) else lag)
 
-    known = m.loc[m.index.isin(avail.index[avail <= decision_ts(d)])]
+    known = m.loc[m.index.isin(avail.index[avail < decision_ts(d)])]  # strictly before (TS1)
     window = [d - timedelta(days=k) for k in range(1, WINDOW + 1)]
     window = [w for w in window if w in known.index and source(w) in known.index]
     if source(d) not in known.index or len(window) < MIN_WINDOW:
@@ -81,11 +62,6 @@ def forecast_day(m: pd.DataFrame, avail: pd.Series, d: date, lag):
     q = known.loc[source(d)].to_numpy() + np.quantile(errors, G21, axis=0)
     used = [source(d), *window, *(source(w) for w in window)]
     return q, avail.loc[used].max()
-
-
-def target_index(d: date) -> pd.DatetimeIndex:
-    """The real quarter-hours (UTC) of Berlin delivery day d: 92, 96 or 100."""
-    return pd.date_range(berlin_ts(d, 0), berlin_ts(d, 24), freq="15min", inclusive="left")
 
 
 def run(prices: pd.DataFrame, days: list[date], models: dict = MODELS) -> tuple[pd.DataFrame, list]:
@@ -125,7 +101,7 @@ def checks(fc: pd.DataFrame, prices: pd.DataFrame, days: list[date]) -> list[str
     q = fc[QCOLS].to_numpy()
     if not np.isfinite(q).all() or (np.diff(q, axis=1) < 0).any():
         problems.append("quantiles NaN or crossing")
-    if (fc["inputs_available_max"] > fc["issued_ts"]).any():
+    if (fc["inputs_available_max"] >= fc["issued_ts"]).any():  # must be strictly before (TS1)
         problems.append("LOOK-AHEAD: an input was published after the issue time")
     target_avail = prices.set_index(["zone", "event_ts"])["available_ts"]
     later = fc.join(target_avail, on=["zone", "event_ts"])["available_ts"]

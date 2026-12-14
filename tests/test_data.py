@@ -5,9 +5,10 @@ from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 
-from eu_power_desk import a0, entsoe, scoring
+from eu_power_desk import a0, entsoe, features, scoring
 from eu_power_desk.calendars import day_hours
 from eu_power_desk.common import DATA, berlin_ts
 
@@ -85,38 +86,50 @@ HAND_RULES = {
 }
 
 
-def a0_by_hand(prices: pd.DataFrame, d, rule) -> np.ndarray:
-    """Independent, slow re-implementation of the naive baselines with string clock keys, for cross-checking."""
-    decision = pd.Timestamp(f"{d - timedelta(days=1)} 11:30", tz="Europe/Berlin").tz_convert("UTC")
-    known = prices[prices["available_ts"] <= decision]
-    keys = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 15, 30, 45)]
+KEYS = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 15, 30, 45)]
 
-    def clock(day):
-        rows = known[known["delivery_date"] == day]
-        if rows.empty:
-            return None
-        seen = {}
-        for ts, res, v in zip(rows["event_ts"], rows["resolution_min"], rows["price_eur_mwh"]):
-            for k in range(res // 15):
-                seen.setdefault((ts + pd.Timedelta(minutes=15 * k)).tz_convert("Europe/Berlin").strftime("%H:%M"),
-                                []).append(v)
-        out, last = {}, None
-        for key in keys:
-            last = float(np.mean(seen[key])) if key in seen else last
-            out[key] = last
-        return out
 
-    src = clock(d - timedelta(days=rule(d)))
-    errors = {key: [] for key in keys}
-    for k in range(1, 29):
-        w = d - timedelta(days=k)
-        now, before = clock(w), clock(w - timedelta(days=rule(w)))
-        if now and before:
-            for key in keys:
-                errors[key].append(now[key] - before[key])
+def decision_by_hand(d, stage="DA"):
+    clock = {"DA": "11:30", "FCR": "07:30"}[stage]
+    return pd.Timestamp(f"{d - timedelta(days=1)} {clock}", tz="Europe/Berlin").tz_convert("UTC")
+
+
+def clock_by_hand(known: pd.DataFrame, day):
+    """{'HH:MM': price} for one Berlin day from raw rows, by string clock keys; None if the day is not known."""
+    rows = known[known["delivery_date"] == day]
+    if rows.empty:
+        return None
+    seen = {}
+    for ts, res, v in zip(rows["event_ts"], rows["resolution_min"], rows["price_eur_mwh"]):
+        for k in range(res // 15):
+            seen.setdefault((ts + pd.Timedelta(minutes=15 * k)).tz_convert("Europe/Berlin").strftime("%H:%M"),
+                            []).append(v)
+    out, last = {}, None
+    for key in KEYS:
+        last = float(np.mean(seen[key])) if key in seen else last
+        out[key] = last
+    return out
+
+
+def local_keys(d):
+    """'HH:MM' Berlin clock key of each real quarter-hour of day d (two '02:xx' runs on a 25-h day)."""
     target = pd.date_range(pd.Timestamp(f"{d}", tz="Europe/Berlin"),
                            pd.Timestamp(f"{d + timedelta(days=1)}", tz="Europe/Berlin"), freq="15min", inclusive="left")
-    return np.array([src[t.strftime("%H:%M")] + np.quantile(errors[t.strftime("%H:%M")], scoring.G21) for t in target])
+    return [t.strftime("%H:%M") for t in target]
+
+
+def a0_by_hand(prices: pd.DataFrame, d, rule) -> np.ndarray:
+    """Independent, slow re-implementation of the naive baselines with string clock keys, for cross-checking."""
+    known = prices[prices["available_ts"] < decision_by_hand(d)]
+    src = clock_by_hand(known, d - timedelta(days=rule(d)))
+    errors = {key: [] for key in KEYS}
+    for k in range(1, 29):
+        w = d - timedelta(days=k)
+        now, before = clock_by_hand(known, w), clock_by_hand(known, w - timedelta(days=rule(w)))
+        if now and before:
+            for key in KEYS:
+                errors[key].append(now[key] - before[key])
+    return np.array([src[key] + np.quantile(errors[key], scoring.G21) for key in local_keys(d)])
 
 
 def test_a0_matches_independent_reimplementation():
@@ -148,3 +161,63 @@ def test_a0_reported_crps_recomputed_by_hand():
         per_qh = 2 * np.trapezoid(integrand, taus, axis=1)  # trapezoid rule over tau, written out independently
         daily = pd.Series(per_qh).groupby(df.loc[sel, "delivery_date"].to_numpy()).mean()
         assert daily.mean() == pytest.approx(summary.loc[("NL", model), "crps"], rel=1e-9)
+
+
+# ---------------------------------------------------------------- feature panel (no weather)
+
+def test_feature_panel_contract():
+    path = DATA / "features" / "panel_noweather.parquet"
+    if not path.exists():
+        pytest.skip("no local data: panel_noweather.parquet")
+    panel = pd.read_parquet(path, columns=[c for c in pq.read_schema(path).names if c != "y"])  # labels not needed
+    features.check_leakage(panel)  # TS1 on every row of every split
+    n = panel.groupby(["zone", "stage", "delivery_date"]).size()
+    assert (n.to_numpy() == n.index.get_level_values("delivery_date").map(lambda d: day_hours(d) * 4)).all()
+    per_day = panel.drop_duplicates(["stage", "delivery_date"])
+    assert (per_day["decision_ts"] == [decision_by_hand(d, s) for d, s in
+                                       zip(per_day["delivery_date"], per_day["stage"])]).all()
+    assert panel.loc[panel["stage"] == "FCR", "load_fc"].isna().all()
+    assert panel["slot"].between(0, 95).all() and panel["zone"].nunique() == 10
+    assert (panel["split"] == panel["delivery_date"].map(features.split_of)).all()
+
+
+def test_features_match_independent_computation():
+    if not (DATA / "features" / "panel_noweather.parquet").exists():
+        pytest.skip("no local data: panel_noweather.parquet")
+    prices = table("entsoe", "da_price.parquet")
+    load_fc = table("entsoe", "load_fc.parquet")
+    rng = np.random.default_rng(1)
+    days = scoring.days_between(features.FIRST_DAY, scoring.VALIDATION[1])
+    zones = sorted(prices["zone"].unique())
+    picks = [(z, days[i], s) for z, i, s in zip(rng.choice(zones, 16), rng.integers(0, len(days), 16),
+                                                rng.choice(["FCR", "DA"], 16))]
+    picks += [("DE-LU", features.FIRST_DAY, "DA"), ("AT", date(2024, 3, 31), "DA"), ("NL", date(2025, 10, 1), "FCR"),
+              ("PL", date(2025, 10, 26), "DA"), ("SE3", date(2025, 12, 4), "DA")]  # edges incl. a missing load day
+    for stage in ("FCR", "DA"):
+        panel = features.load(("train", "validation"), stage)
+        for zone, d, s in [p for p in picks if p[2] == stage]:
+            got = panel[(panel["zone"] == zone) & (panel["delivery_date"] == d)].sort_values("event_ts")
+            t = decision_by_hand(d, stage)
+            zp = prices[prices["zone"] == zone]
+            known = zp[zp["available_ts"] < t]
+            keys = local_keys(d)
+            for lag in (1, 2, 3, 7):
+                src = clock_by_hand(known, d - timedelta(days=lag))
+                assert np.allclose(got[f"p_d{lag}"], [src[k] for k in keys]), (zone, d, stage, lag)
+            d1 = known.loc[known["delivery_date"] == d - timedelta(days=1), "price_eur_mwh"]
+            assert np.allclose(got[["p_d1_min", "p_d1_max", "p_d1_mean"]].iloc[0], [d1.min(), d1.max(), d1.mean()])
+            exact = {}  # the label: no availability filter, it is published after the decision
+            zd = zp[zp["delivery_date"] == d]
+            for ts, res, v in zip(zd["event_ts"], zd["resolution_min"], zd["price_eur_mwh"]):
+                for k in range(res // 15):
+                    exact[ts + pd.Timedelta(minutes=15 * k)] = v
+            assert np.allclose(got["y"], [exact[ts] for ts in got["event_ts"]]), (zone, d, "y")
+            lz = load_fc[(load_fc["zone"] == zone) & (load_fc["available_ts_rule"] < t)]
+            lz = lz[lz["event_ts"].dt.tz_convert("Europe/Berlin").dt.date == d]
+            expected = {}
+            for res in (60, 15):  # 15-min rows written last, so they win
+                for ts, v in zip(lz.loc[lz["resolution_min"] == res, "event_ts"], lz.loc[lz["resolution_min"] == res, "load_mw"]):
+                    for k in range(res // 15):
+                        expected[ts + pd.Timedelta(minutes=15 * k)] = v
+            want = np.array([expected.get(ts, np.nan) for ts in got["event_ts"]], dtype=float)
+            assert np.allclose(got["load_fc"], want, equal_nan=True), (zone, d, stage, "load")
