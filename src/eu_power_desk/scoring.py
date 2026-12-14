@@ -222,30 +222,37 @@ def common_days(daily: pd.DataFrame, models: list[str], days: list[date]) -> tup
     return kept[kept["model"].isin(models)], dropped
 
 
-def evaluate(forecasts: pd.DataFrame, actual: pd.DataFrame, days: list[date], reference: str) -> dict[str, pd.DataFrame]:
-    """Summary per zone and model on common days: CRPS, CRPSS vs `reference`, coverage with CIs, PIT tails,
-    DM / GW / MDE against the reference, and CRPS by month."""
-    models = sorted(forecasts["model"].unique(), key=lambda m: (m != reference, m))
+def evaluate(forecasts: pd.DataFrame, actual: pd.DataFrame, days: list[date],
+             references: list[str]) -> dict[str, pd.DataFrame]:
+    """Summary per zone and model on common days: CRPS, CRPSS vs each reference, coverage with CIs, PIT tails,
+    DM / GW / MDE of every other model against each reference, and CRPS by month."""
+    models = sorted(forecasts["model"].unique(), key=lambda m: (m not in references, m))
+    if not set(references) <= set(models):
+        raise ValueError(f"references {references} not all among the models {models}")
     scores = score(forecasts, actual)
     daily, dropped = common_days(daily_losses(scores), models, days)
     scores = scores.merge(daily[["model", "zone", "delivery_date"]], on=["model", "zone", "delivery_date"])
+    losses = daily.pivot_table(index=["zone", "delivery_date"], columns="model", values="loss")  # common days: no gaps
 
     rows, tests = [], []
     for (zone, model), g in daily.groupby(["zone", "model"]):
-        ref = daily[(daily["zone"] == zone) & (daily["model"] == reference)].set_index("delivery_date")["loss"]
-        loss = g.set_index("delivery_date")["loss"].reindex(ref.index)
-        skill = 1 - loss.sum() / ref.sum() if ref.sum() > 0 else np.nan  # NaN if the reference is perfect
-        row = {"zone": zone, "model": model, "days": len(g), "crps": loss.mean(), "crpss": skill}
-        for k, (_, _, nominal) in INTERVALS.items():
+        loss = losses.loc[zone, model]
+        row = {"zone": zone, "model": model, "days": len(g), "crps": loss.mean()}
+        for ref in references:
+            r = losses.loc[zone, ref]
+            row[f"crpss_vs_{ref}"] = 1 - loss.sum() / r.sum() if r.sum() > 0 else np.nan  # NaN if ref is perfect
+        for k in INTERVALS:
             lo, hi = block_bootstrap_ci(g[f"hits_{k}"], g["n"])
             row |= {f"cov_{k}": g[f"hits_{k}"].sum() / g["n"].sum(), f"cov_{k}_lo": lo, f"cov_{k}_hi": hi}
         pit = scores.loc[(scores["zone"] == zone) & (scores["model"] == model), "pit_bin"]
         row |= {"below_q05": (pit <= 1).mean(), "above_q95": (pit >= len(G21) - 1).mean()}  # nominal 5% each
         rows.append(row)
-        if model != reference:
-            a, b = ref.to_numpy(), loss.to_numpy()
+        for ref in references:
+            if model == ref or (model in references and references.index(model) < references.index(ref)):
+                continue  # each pair of references is tested once: later reference vs earlier one
+            a, b = losses.loc[zone, ref].to_numpy(), loss.to_numpy()
             dm, gw, m = dm_test(a, b), gw_test(a, b), mde(a, b)
-            tests.append({"zone": zone, "model": model, "vs": reference, "T": dm["T"], "nw_lag": dm["lag"],
+            tests.append({"zone": zone, "model": model, "vs": ref, "T": dm["T"], "nw_lag": dm["lag"],
                           "mean_diff": (a - b).mean(), "dm_stat": dm["stat"],
                           "dm_p_model_better": dm["p_b_better"], "dm_p_two_sided": dm["p_two_sided"],
                           "gw_stat": gw["stat"], "gw_p": gw["p"], "mde": m,
@@ -255,5 +262,8 @@ def evaluate(forecasts: pd.DataFrame, actual: pd.DataFrame, days: list[date], re
                .pivot_table(index=["zone", "model"], columns="month", values="loss", aggfunc="mean"))
     pit = (scores.groupby(["zone", "model"])["pit_bin"].value_counts(normalize=True)
            .unstack(fill_value=0.0).reindex(columns=range(len(G21) + 1), fill_value=0.0))
-    return {"summary": pd.DataFrame(rows), "tests": pd.DataFrame(tests), "monthly": monthly, "pit": pit,
+    tests = pd.DataFrame(tests)
+    if len(tests):
+        tests = tests.sort_values(["vs", "model", "zone"], ignore_index=True)
+    return {"summary": pd.DataFrame(rows), "tests": tests, "monthly": monthly, "pit": pit,
             "daily": daily, "dropped": dropped}

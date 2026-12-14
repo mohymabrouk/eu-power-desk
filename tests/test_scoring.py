@@ -204,11 +204,11 @@ def synthetic_case():
 
 def test_evaluate_uses_common_days_only():
     fc, actual, days = synthetic_case()
-    res = scoring.evaluate(fc, actual, days, reference="A")
+    res = scoring.evaluate(fc, actual, days, references=["A"])
     assert res["dropped"]["delivery_date"].tolist() == [days[5]]
     s = res["summary"].set_index("model")
     assert s.loc["A", "days"] == s.loc["B", "days"] == 13
-    assert s.loc["B", "crps"] < s.loc["A", "crps"] and s.loc["B", "crpss"] > 0 and s.loc["A", "crpss"] == 0
+    assert s.loc["B", "crps"] < s.loc["A", "crps"] and s.loc["B", "crpss_vs_A"] > 0 and s.loc["A", "crpss_vs_A"] == 0
     t = res["tests"].iloc[0]
     assert t["model"] == "B" and t["T"] == 13 and t["mean_diff"] > 0
 
@@ -216,7 +216,7 @@ def test_evaluate_uses_common_days_only():
 def test_incomplete_actual_day_is_dropped():
     fc, actual, days = synthetic_case()
     actual = actual.drop(actual.index[actual["delivery_date"] == days[0]][:4])  # 4 quarter-hours missing
-    res = scoring.evaluate(fc, actual, days, reference="A")
+    res = scoring.evaluate(fc, actual, days, references=["A"])
     assert set(res["dropped"]["delivery_date"]) == {days[0], days[5]}
 
 

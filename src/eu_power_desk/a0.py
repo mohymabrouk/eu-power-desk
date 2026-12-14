@@ -2,8 +2,11 @@
 
 A0: each quarter-hour of delivery day D is forecast by the price at the same Berlin clock time on D-7.
 Its 21 quantiles add, per quarter-hour, the empirical quantiles (linear interpolation) of the last 28 days'
-errors of that same rule. NAIVE_D1 (lag 1) is a check only, never a reported arm: it gives the DM test a
-first real comparison.
+errors of that same rule.
+A0_EPF: the standard naive of the EPF literature (Nowotarski et al. 2014; epftoolbox `naive_forecast`):
+D-7 on Mon, Sat, Sun and D-1 on Tue-Fri, with quantiles from the last 28 days' errors of that rule (each past
+day with its own weekday's lag). Both are reported (decided 2026-12-14): A0 as specified, A0_EPF as the
+stronger floor. NAIVE_D1 (always D-1) is a check only, never a reported arm.
 
 Point-in-time: the forecast for D is issued at 11:30 Berlin on D-1 and uses only prices with
 available_ts <= that time (D-1 prices are public at 13:00 on D-2). Each forecast row stores the latest
@@ -30,7 +33,13 @@ from .calendars import day_hours
 from .common import BERLIN, DATA, berlin_ts, setup_logging, write_parquet
 from .scoring import G21, QCOLS
 
-LAGS = {"A0": 7, "NAIVE_D1": 1}
+def epf_lag(d: date) -> int:
+    """Standard EPF naive: D-7 on Monday, Saturday and Sunday, D-1 on Tuesday to Friday."""
+    return 7 if d.weekday() in (0, 5, 6) else 1
+
+
+MODELS = {"A0": 7, "A0_EPF": epf_lag, "NAIVE_D1": 1}  # lag in days, or a rule giving the lag per delivery day
+REFERENCES = ["A0", "A0_EPF"]  # reported floors; skill and DM are shown against both
 WINDOW = 28  # days of past errors behind the quantiles
 MIN_WINDOW = 21  # fewer usable error days than this -> no forecast for that zone-day
 DECISION = (11, 30)  # Berlin time on D-1
@@ -56,17 +65,21 @@ def slot_matrix(prices: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
     return m, p.groupby("day")["available_ts"].max()
 
 
-def forecast_day(m: pd.DataFrame, avail: pd.Series, d: date, lag: int):
-    """(21 x 96 slot quantiles, latest available_ts used) for delivery day d, or None if history is short."""
+def forecast_day(m: pd.DataFrame, avail: pd.Series, d: date, lag):
+    """(21 x 96 slot quantiles, latest available_ts used) for delivery day d, or None if history is short.
+
+    lag: days (int) or a rule date -> days; past errors use each past day's own lag."""
+    def source(day: date) -> date:
+        return day - timedelta(days=lag(day) if callable(lag) else lag)
+
     known = m.loc[m.index.isin(avail.index[avail <= decision_ts(d)])]
-    src = d - timedelta(days=lag)
     window = [d - timedelta(days=k) for k in range(1, WINDOW + 1)]
-    window = [w for w in window if w in known.index and w - timedelta(days=lag) in known.index]
-    if src not in known.index or len(window) < MIN_WINDOW:
+    window = [w for w in window if w in known.index and source(w) in known.index]
+    if source(d) not in known.index or len(window) < MIN_WINDOW:
         return None
-    errors = known.loc[window].to_numpy() - known.loc[[w - timedelta(days=lag) for w in window]].to_numpy()
-    q = known.loc[src].to_numpy() + np.quantile(errors, G21, axis=0)
-    used = [src, *window, *(w - timedelta(days=lag) for w in window)]
+    errors = known.loc[window].to_numpy() - known.loc[[source(w) for w in window]].to_numpy()
+    q = known.loc[source(d)].to_numpy() + np.quantile(errors, G21, axis=0)
+    used = [source(d), *window, *(source(w) for w in window)]
     return q, avail.loc[used].max()
 
 
@@ -75,7 +88,7 @@ def target_index(d: date) -> pd.DatetimeIndex:
     return pd.date_range(berlin_ts(d, 0), berlin_ts(d, 24), freq="15min", inclusive="left")
 
 
-def run(prices: pd.DataFrame, days: list[date], lags: dict[str, int] = LAGS) -> tuple[pd.DataFrame, list]:
+def run(prices: pd.DataFrame, days: list[date], models: dict = MODELS) -> tuple[pd.DataFrame, list]:
     """Forecasts for every zone, model and day. Returns (forecast rows, skipped (model, zone, day) list)."""
     scoring.assert_test_locked(days)
     out, skipped = [], []
@@ -83,7 +96,7 @@ def run(prices: pd.DataFrame, days: list[date], lags: dict[str, int] = LAGS) -> 
         m, avail = slot_matrix(zp)
         for d in days:
             idx = target_index(d)
-            for model, lag in lags.items():
+            for model, lag in models.items():
                 res = forecast_day(m, avail, d, lag)
                 if res is None:
                     skipped.append((model, zone, d))
@@ -107,8 +120,8 @@ def checks(fc: pd.DataFrame, prices: pd.DataFrame, days: list[date]) -> list[str
     expected = n.index.get_level_values("delivery_date").map(lambda d: int(day_hours(d) * 4))
     if (n.to_numpy() != np.asarray(expected)).any():
         problems.append("rows per day do not match the DST calendar")
-    if len(n) != len(LAGS) * prices["zone"].nunique() * len(days):
-        problems.append(f"{len(LAGS) * prices['zone'].nunique() * len(days) - len(n)} model-zone-days missing")
+    if len(n) != len(MODELS) * prices["zone"].nunique() * len(days):
+        problems.append(f"{len(MODELS) * prices['zone'].nunique() * len(days) - len(n)} model-zone-days missing")
     q = fc[QCOLS].to_numpy()
     if not np.isfinite(q).all() or (np.diff(q, axis=1) < 0).any():
         problems.append("quantiles NaN or crossing")
@@ -133,20 +146,20 @@ def main() -> None:
              fc.groupby(["model", "zone", "delivery_date"]).ngroups, len(skipped))
 
     actual = prices[prices["delivery_date"].isin(days)]
-    res = scoring.evaluate(fc, actual, days, reference="A0")
+    res = scoring.evaluate(fc, actual, days, references=REFERENCES)
     for name in ("summary", "tests", "daily", "dropped"):
         write_parquet(res[name], DATA / "scores" / f"a0_validation_{name}.parquet")
 
     pd.set_option("display.width", 250)
     problems = checks(fc, prices, days)
-    log.info("REPORT A0 validation %s .. %s (%d days, 10 zones); NAIVE_D1 is a check, not an arm",
+    log.info("REPORT A0 / A0_EPF validation %s .. %s (%d days, 10 zones); NAIVE_D1 is a check, not an arm",
              days[0], days[-1], len(days))
     log.info("REPORT forecast contract: %s", "all checks ok" if not problems else "; ".join(problems))
     log.info("REPORT dropped zone-days (not complete for every model): %d", len(res["dropped"]))
-    log.info("REPORT CRPS (EUR/MWh), skill vs A0, coverage (nominal 80%% / 90%%) with 95%% block-bootstrap CI, "
-             "PIT tails (nominal 5%% each):\n%s", res["summary"].round(3).to_string(index=False))
-    log.info("REPORT DM / GW vs A0 (dm_p_model_better small = NAIVE_D1 better; mean_diff = A0 - model):\n%s",
-             res["tests"].round(4).to_string(index=False))
+    log.info("REPORT CRPS (EUR/MWh), skill vs each floor, coverage (nominal 80%% / 90%%) with 95%% block-bootstrap "
+             "CI, PIT tails (nominal 5%% each):\n%s", res["summary"].round(3).to_string(index=False))
+    log.info("REPORT DM / GW of each model vs each floor (dm_p_model_better small = model better; "
+             "mean_diff = floor - model):\n%s", res["tests"].round(4).to_string(index=False))
     log.info("REPORT CRPS by month:\n%s", res["monthly"].round(2).to_string())
     if problems:
         raise SystemExit("forecast contract failed: " + "; ".join(problems))

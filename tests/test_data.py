@@ -77,8 +77,16 @@ def test_a0_forecast_contract():
     assert a0.checks(fc, prices, days) == []
 
 
-def a0_by_hand(prices: pd.DataFrame, d, lag: int) -> np.ndarray:
-    """Independent, slow re-implementation of A0 with string clock keys, for cross-checking."""
+# Lag rules written out again here, independently of a0.py (weekday names, not weekday numbers).
+HAND_RULES = {
+    "A0": lambda d: 7,
+    "A0_EPF": lambda d: 7 if d.strftime("%a") in ("Mon", "Sat", "Sun") else 1,
+    "NAIVE_D1": lambda d: 1,
+}
+
+
+def a0_by_hand(prices: pd.DataFrame, d, rule) -> np.ndarray:
+    """Independent, slow re-implementation of the naive baselines with string clock keys, for cross-checking."""
     decision = pd.Timestamp(f"{d - timedelta(days=1)} 11:30", tz="Europe/Berlin").tz_convert("UTC")
     known = prices[prices["available_ts"] <= decision]
     keys = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 15, 30, 45)]
@@ -98,11 +106,11 @@ def a0_by_hand(prices: pd.DataFrame, d, lag: int) -> np.ndarray:
             out[key] = last
         return out
 
-    src = clock(d - timedelta(days=lag))
+    src = clock(d - timedelta(days=rule(d)))
     errors = {key: [] for key in keys}
     for k in range(1, 29):
         w = d - timedelta(days=k)
-        now, before = clock(w), clock(w - timedelta(days=lag))
+        now, before = clock(w), clock(w - timedelta(days=rule(w)))
         if now and before:
             for key in keys:
                 errors[key].append(now[key] - before[key])
@@ -119,12 +127,13 @@ def test_a0_matches_independent_reimplementation():
     days = scoring.days_between(*scoring.VALIDATION)
     picks = [(z, days[i]) for z, i in zip(rng.choice(zones, 20), rng.integers(0, len(days), 20))]
     picks += [("DE-LU", date(2025, 10, 1)), ("FR", date(2025, 10, 26)), ("SE4", date(2025, 11, 2))]  # edges
+    assert set(HAND_RULES) == set(a0.MODELS)
     for zone, d in picks:
         zp = prices[prices["zone"] == zone]
-        for model, lag in a0.LAGS.items():
+        for model, rule in HAND_RULES.items():
             got = fc[(fc["zone"] == zone) & (fc["delivery_date"] == d) & (fc["model"] == model)]
             got = got.sort_values("event_ts")[scoring.QCOLS].to_numpy()
-            assert np.allclose(got, a0_by_hand(zp, d, lag), atol=1e-9), (zone, d, model)
+            assert np.allclose(got, a0_by_hand(zp, d, rule), atol=1e-9), (zone, d, model)
 
 
 def test_a0_reported_crps_recomputed_by_hand():
@@ -133,7 +142,7 @@ def test_a0_reported_crps_recomputed_by_hand():
     prices = table("entsoe", "da_price.parquet")[["zone", "event_ts", "price_eur_mwh"]]
     df = fc[fc["zone"] == "NL"].merge(prices, on=["zone", "event_ts"])
     taus, q, y = scoring.G21, df[scoring.QCOLS].to_numpy(), df["price_eur_mwh"].to_numpy()
-    for model in a0.LAGS:
+    for model in a0.MODELS:
         sel = (df["model"] == model).to_numpy()
         integrand = np.array([[(yi - qk) * (t - (yi < qk)) for qk, t in zip(row, taus)] for yi, row in zip(y[sel], q[sel])])
         per_qh = 2 * np.trapezoid(integrand, taus, axis=1)  # trapezoid rule over tau, written out independently

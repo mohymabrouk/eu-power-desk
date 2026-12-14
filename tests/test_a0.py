@@ -8,7 +8,7 @@ import pytest
 
 from eu_power_desk import a0, scoring
 from eu_power_desk.common import BERLIN, berlin_ts
-from eu_power_desk.scoring import QCOLS
+from eu_power_desk.scoring import G21, QCOLS
 
 
 def make_prices(first: date, last: date, value, zone: str = "DE-LU") -> pd.DataFrame:
@@ -42,7 +42,7 @@ def test_weekly_pattern_is_forecast_exactly():
     days = scoring.days_between(date(2026, 1, 5), date(2026, 1, 31))
     fc, skipped = a0.run(prices, days)
     assert skipped == []
-    res = scoring.evaluate(fc, prices[prices["delivery_date"].isin(days)], days, reference="A0")
+    res = scoring.evaluate(fc, prices[prices["delivery_date"].isin(days)], days, references=["A0"])
     s = res["summary"].set_index("model")
     assert s.loc["A0", "crps"] == pytest.approx(0, abs=1e-9) and s.loc["NAIVE_D1", "crps"] > 1
     assert s.loc["A0", "cov_PI80"] == 1
@@ -53,23 +53,40 @@ def test_no_look_ahead_poison():
     prices = make_prices(date(2025, 10, 1), date(2025, 12, 31), noisy())
     d = date(2025, 12, 10)
     m, avail = a0.slot_matrix(prices)
-    clean = {lag: a0.forecast_day(m, avail, d, lag) for lag in (7, 1)}
+    clean = {name: a0.forecast_day(m, avail, d, lag) for name, lag in a0.MODELS.items()}
 
     poisoned = prices.copy()
     future = poisoned["available_ts"] > a0.decision_ts(d)
     assert future.any() and poisoned.loc[future, "delivery_date"].min() == d
     poisoned.loc[future, "price_eur_mwh"] = 1e6
     m2, avail2 = a0.slot_matrix(poisoned)
-    for lag in (7, 1):
+    for name, lag in a0.MODELS.items():
         q, used = a0.forecast_day(m2, avail2, d, lag)
-        assert np.array_equal(q, clean[lag][0]) and used == clean[lag][1] <= a0.decision_ts(d)
+        assert np.array_equal(q, clean[name][0]) and used == clean[name][1] <= a0.decision_ts(d)
 
-    # Positive control: changing D-1, which IS public at the decision time, must change both forecasts.
+    # Positive control: changing D-1, which IS public at the decision time, must change every forecast.
     changed = prices.copy()
     changed.loc[changed["delivery_date"] == d - timedelta(days=1), "price_eur_mwh"] += 100
     m3, avail3 = a0.slot_matrix(changed)
-    for lag in (7, 1):
-        assert not np.array_equal(a0.forecast_day(m3, avail3, d, lag)[0], clean[lag][0])
+    for name, lag in a0.MODELS.items():
+        assert not np.array_equal(a0.forecast_day(m3, avail3, d, lag)[0], clean[name][0])
+
+
+def test_epf_rule_known_answer():
+    # Price = day number (flat within the day). D-7 errors are always 7, D-1 errors always 1.
+    # EPF naive: over any 28 days, 12 errors of 7 (Mon/Sat/Sun) and 16 of 1 -> median error 1.
+    first = date(2025, 10, 1)
+    prices = make_prices(first, date(2025, 12, 31), lambda d, t: float((d - first).days))
+    m, avail = a0.slot_matrix(prices)
+    median = list(G21).index(0.5)
+    for d in scoring.days_between(date(2025, 12, 1), date(2025, 12, 14)):
+        k = (d - first).days
+        q_a0 = a0.forecast_day(m, avail, d, 7)[0]
+        q_epf = a0.forecast_day(m, avail, d, a0.epf_lag)[0]
+        assert np.allclose(q_a0, k)  # D-7 value + 7, every quantile
+        expected_src = k - 7 if d.strftime("%a") in ("Mon", "Sat", "Sun") else k - 1
+        assert np.allclose(q_epf[median], expected_src + 1)
+        assert np.allclose(q_epf[0], expected_src + 1) and np.allclose(q_epf[-1], expected_src + 7)
 
 
 def test_issue_time_and_inputs_in_output():
@@ -121,8 +138,9 @@ def test_short_history_is_skipped_not_guessed():
 def test_missing_lag_day_is_skipped():
     prices = make_prices(date(2025, 10, 1), date(2025, 12, 31), noisy(5))
     prices = prices[prices["delivery_date"] != date(2025, 12, 13)]
-    fc, skipped = a0.run(prices, [date(2025, 12, 20)])
-    assert skipped == [("A0", "DE-LU", date(2025, 12, 20))] and set(fc["model"]) == {"NAIVE_D1"}
+    fc, skipped = a0.run(prices, [date(2025, 12, 20)])  # a Saturday: A0 and A0_EPF both need 2025-12-13
+    assert sorted(skipped) == [("A0", "DE-LU", date(2025, 12, 20)), ("A0_EPF", "DE-LU", date(2025, 12, 20))]
+    assert set(fc["model"]) == {"NAIVE_D1"}
 
 
 def test_run_refuses_test_window():
