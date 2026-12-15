@@ -12,14 +12,17 @@ Writes
 Raw GRIB bytes are not kept: the public bucket is the archive and the manifest can re-fetch them.
 
 Run: uv run python -m eu_power_desk.ecmwf [YYYY-MM-DD ...]   (no dates = the 3 test days)
+     uv run python -m eu_power_desk.ecmwf --from 2024-03-07 [--to YYYY-MM-DD]   (backfill; default --to today)
+Safe to re-run: a run whose manifest and grid are on disk with all 60 fields checked is skipped, so a stopped
+backfill resumes where it was. Incomplete runs are fetched again.
 Data: ECMWF open data, CC BY 4.0. Credit "(c) ECMWF" and "based on data and products of ECMWF".
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
-import sys
 from datetime import date, datetime, timedelta
 from urllib.parse import quote
 
@@ -160,6 +163,20 @@ def fetch_run(f: Fetcher, stage: str, run_date: date, cycle: int, steps: list[in
     return man, grid, problems
 
 
+def paths(run_date: date, cycle: int):
+    part = f"run_date={run_date:%Y%m%d}/cycle={cycle:02d}z"
+    return DATA / "raw" / "ecmwf" / "manifest" / part / "manifest.parquet", DATA / "nwp_grid" / part / "grid.parquet"
+
+
+def run_done(run_date: date, cycle: int, steps: list[int]) -> bool:
+    """True if this run is on disk complete: every field of every step fetched and all checks passed."""
+    man_p, grid_p = paths(run_date, cycle)
+    if not (man_p.exists() and grid_p.exists()):
+        return False
+    man = pd.read_parquet(man_p, columns=["all_checks_ok"])
+    return len(man) == len(PARAMS) * len(steps) and bool(man["all_checks_ok"].all())
+
+
 def sanity(grid: pd.DataFrame) -> tuple[list[str], float]:
     """Physical range checks. Returns (issues, minimum 3-hourly solar flux in W/m2)."""
     issues = []
@@ -182,45 +199,61 @@ def sanity(grid: pd.DataFrame) -> tuple[list[str], float]:
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description="ECMWF IFS byte-range downloader")
+    ap.add_argument("days", nargs="*", type=date.fromisoformat, help="delivery days (default: the 3 test days)")
+    ap.add_argument("--from", dest="first", type=date.fromisoformat, help="backfill from this delivery day")
+    ap.add_argument("--to", dest="last", type=date.fromisoformat, help="backfill up to this day (default today)")
+    a = ap.parse_args()
+    if a.first:
+        days = list(pd.date_range(a.first, a.last or date.today(), freq="D").date)
+    else:
+        days = a.days or TEST_DAYS
     log = setup_logging("ecmwf")
-    days = [date.fromisoformat(a) for a in sys.argv[1:]] or TEST_DAYS
     f = Fetcher("gcs", log, min_interval=0.25)
-    summary = []
-    for day in days:
-        day_bytes = 0
+    rows = []
+    log.info("ecmwf: %d delivery days %s .. %s, %d runs", len(days), days[0], days[-1], 2 * len(days))
+    for n, day in enumerate(days, 1):
         for stage, run_date, cycle, steps, decision_ts in stage_runs(day):
-            part = f"run_date={run_date:%Y%m%d}/cycle={cycle:02d}z"
+            row = {"day": day, "stage": stage, "run": f"{run_date} {cycle:02d}z", "status": "skipped", "mb": 0.0,
+                   "late": False, "min_flux": float("nan"), "problems": ""}
+            if run_done(run_date, cycle, steps):
+                rows.append(row)
+                continue
             man, grid, problems = fetch_run(f, stage, run_date, cycle, steps, log)
             if grid.empty:
                 problems.append("no data")
-                min_flux = float("nan")
             else:
-                issues, min_flux = sanity(grid)
+                issues, row["min_flux"] = sanity(grid)
                 problems += issues
-            write_parquet(man, DATA / "raw" / "ecmwf" / "manifest" / part / "manifest.parquet")
-            write_parquet(grid, DATA / "nwp_grid" / part / "grid.parquet")
-            run_avail = man["publisher_ts"].max()
-            run_bytes = int(man["byte_length"].sum())
-            day_bytes += run_bytes
-            bpv = man.groupby("param")["bits_per_value"].agg(lambda s: sorted(set(s)))
-            disk = (DATA / "nwp_grid" / part / "grid.parquet").stat().st_size
-            log.info(
-                "REPORT %s %s run %s %02dz: messages %d/60, all checks ok: %s, downloaded %.1f MB, kept %.1f MB, "
-                "published %s, bid deadline %s, published before deadline: %s",
-                day, stage, run_date, cycle, len(man), bool(man["all_checks_ok"].all()) and not problems,
-                run_bytes / 1e6, disk / 1e6, f"{run_avail:%Y-%m-%d %H:%M}Z", f"{decision_ts:%Y-%m-%d %H:%M}Z",
-                run_avail < pd.Timestamp(decision_ts),
-            )
-            log.info("REPORT     bits per value: %s; lowest 3-h solar flux %.2f W/m2 (rounding noise, clip to 0)",
-                     dict(bpv), min_flux)
+                man_p, grid_p = paths(run_date, cycle)
+                write_parquet(grid, grid_p)  # grid first: a run counts as done only once its manifest exists
+                write_parquet(man, man_p)
+                row["late"] = bool(man["publisher_ts"].max() >= pd.Timestamp(decision_ts))
+                row["mb"] = man["byte_length"].sum() / 1e6
+            row["status"] = "problems" if problems else "ok"
+            row["problems"] = "; ".join(problems)[:300]
             for p in problems:
-                log.warning("PROBLEM %s %s: %s", day, stage, p)
-        summary.append((day, day_bytes))
-    n_days = (date.today() - FIRST_DAY).days + 1
-    per_day = [b for _, b in summary]
-    log.info("REPORT MB per delivery day: %s", {str(d): round(b / 1e6, 1) for d, b in summary})
-    log.info("REPORT full backfill estimate for %d days (%s -> today): %.0f-%.0f GB",
-             n_days, FIRST_DAY, n_days * min(per_day) / 1e9, n_days * max(per_day) / 1e9)
+                log.warning("PROBLEM %s %s run %s: %s", day, stage, row["run"], p)
+            log.info("%s %s run %s: %s, %d messages, %.1f MB%s", day, stage, row["run"], row["status"], len(man),
+                     row["mb"], ", PUBLISHED AFTER THE DEADLINE" if row["late"] else "")
+            rows.append(row)
+        if n % 25 == 0:
+            done = pd.DataFrame(rows)
+            log.info("progress %d/%d days, %.1f GB downloaded so far", n, len(days), done["mb"].sum() / 1e3)
+
+    r = pd.DataFrame(rows)
+    kept = sum(p.stat().st_size for p in (DATA / "nwp_grid").rglob("grid.parquet")) / 1e9
+    counts = r["status"].value_counts().to_dict()
+    log.info("REPORT ecmwf %s .. %s: %d runs: %s; downloaded %.2f GB; grid kept on disk %.2f GB",
+             days[0], days[-1], len(r), counts, r["mb"].sum() / 1e3, kept)
+    bad = r[r["status"] == "problems"]
+    log.info("REPORT runs with problems (fetched again on the next run): %d %s", len(bad),
+             bad[["day", "stage", "run", "problems"]].head(20).to_dict("records") if len(bad) else "")
+    late = r[r["late"]]
+    log.info("REPORT runs published at or after their bid deadline: %d %s", len(late),
+             late[["day", "stage", "run"]].head(20).to_dict("records") if len(late) else "")
+    if r["min_flux"].notna().any():
+        log.info("REPORT lowest 3-h solar flux %.2f W/m2 (rounding noise; clip to 0)", r["min_flux"].min())
     log.info("DONE requests=%d retries=%d statuses=%s", f.n_requests, f.n_retries, dict(f.status_counts))
 
 
