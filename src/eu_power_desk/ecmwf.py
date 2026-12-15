@@ -15,6 +15,7 @@ Run: uv run python -m eu_power_desk.ecmwf [YYYY-MM-DD ...]   (no dates = the 3 t
      uv run python -m eu_power_desk.ecmwf --from 2024-03-07 [--to YYYY-MM-DD]   (backfill; default --to today)
 Safe to re-run: a run whose manifest and grid are on disk with all 60 fields checked is skipped, so a stopped
 backfill resumes where it was. Incomplete runs are fetched again.
+Disk guard: before each run it checks the free disk space and stops (exit code 1) below MIN_FREE_GB.
 Data: ECMWF open data, CC BY 4.0. Credit "(c) ECMWF" and "based on data and products of ECMWF".
 """
 
@@ -30,7 +31,7 @@ import eccodes
 import numpy as np
 import pandas as pd
 
-from .common import DATA, DECISIONS, UTC, Fetcher, berlin_ts, now_utc, setup_logging, write_parquet
+from .common import DATA, DECISIONS, UTC, Fetcher, berlin_ts, free_gb, now_utc, setup_logging, write_parquet
 
 BUCKET = "ecmwf-open-data"
 GCS = f"https://storage.googleapis.com/{BUCKET}"
@@ -41,6 +42,7 @@ EXPECTED_SHAPE = (93, 125)
 FIRST_DAY = date(2024, 3, 7)  # first delivery day with 100u/100v/ssrd in both runs
 # Far apart on purpose: start of history, mid-2025 summer, after the 2026-10-20 packing change.
 TEST_DAYS = [date(2024, 3, 7), date(2025, 7, 15), date(2026, 11, 15)]
+MIN_FREE_GB = 10.0  # the backfill stops before a run if less disk space than this is free
 
 
 def stage_runs(delivery: date):
@@ -210,8 +212,9 @@ def main() -> None:
         days = a.days or TEST_DAYS
     log = setup_logging("ecmwf")
     f = Fetcher("gcs", log, min_interval=0.25)
-    rows = []
-    log.info("ecmwf: %d delivery days %s .. %s, %d runs", len(days), days[0], days[-1], 2 * len(days))
+    rows, stopped = [], ""
+    log.info("ecmwf: %d delivery days %s .. %s, %d runs, %.1f GB free", len(days), days[0], days[-1],
+             2 * len(days), free_gb())
     for n, day in enumerate(days, 1):
         for stage, run_date, cycle, steps, decision_ts in stage_runs(day):
             row = {"day": day, "stage": stage, "run": f"{run_date} {cycle:02d}z", "status": "skipped", "mb": 0.0,
@@ -219,6 +222,10 @@ def main() -> None:
             if run_done(run_date, cycle, steps):
                 rows.append(row)
                 continue
+            free = free_gb()
+            if free < MIN_FREE_GB:
+                stopped = f"only {free:.1f} GB free (< {MIN_FREE_GB:.0f}) before {day} {stage} run {row['run']}"
+                break
             man, grid, problems = fetch_run(f, stage, run_date, cycle, steps, log)
             if grid.empty:
                 problems.append("no data")
@@ -237,11 +244,14 @@ def main() -> None:
             log.info("%s %s run %s: %s, %d messages, %.1f MB%s", day, stage, row["run"], row["status"], len(man),
                      row["mb"], ", PUBLISHED AFTER THE DEADLINE" if row["late"] else "")
             rows.append(row)
+        if stopped:
+            break
         if n % 25 == 0:
             done = pd.DataFrame(rows)
-            log.info("progress %d/%d days, %.1f GB downloaded so far", n, len(days), done["mb"].sum() / 1e3)
+            log.info("progress %d/%d days, %.1f GB downloaded so far, %.1f GB free", n, len(days),
+                     done["mb"].sum() / 1e3, free_gb())
 
-    r = pd.DataFrame(rows)
+    r = pd.DataFrame(rows, columns=["day", "stage", "run", "status", "mb", "late", "min_flux", "problems"])
     kept = sum(p.stat().st_size for p in (DATA / "nwp_grid").rglob("grid.parquet")) / 1e9
     counts = r["status"].value_counts().to_dict()
     log.info("REPORT ecmwf %s .. %s: %d runs: %s; downloaded %.2f GB; grid kept on disk %.2f GB",
@@ -249,12 +259,15 @@ def main() -> None:
     bad = r[r["status"] == "problems"]
     log.info("REPORT runs with problems (fetched again on the next run): %d %s", len(bad),
              bad[["day", "stage", "run", "problems"]].head(20).to_dict("records") if len(bad) else "")
-    late = r[r["late"]]
+    late = r[r["late"].astype(bool)]
     log.info("REPORT runs published at or after their bid deadline: %d %s", len(late),
              late[["day", "stage", "run"]].head(20).to_dict("records") if len(late) else "")
     if r["min_flux"].notna().any():
         log.info("REPORT lowest 3-h solar flux %.2f W/m2 (rounding noise; clip to 0)", r["min_flux"].min())
     log.info("DONE requests=%d retries=%d statuses=%s", f.n_requests, f.n_retries, dict(f.status_counts))
+    if stopped:
+        log.error("STOPPED by the disk guard: %s. Free space, then rerun the same command to resume.", stopped)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
 
-from eu_power_desk import calendars
+from eu_power_desk import calendars, common
 from eu_power_desk.common import berlin_ts, redact
 
 
@@ -46,3 +47,10 @@ def test_redact_hides_telegram_tokens():
     bare = redact(f"token {fake} rejected")
     assert fake not in bare and "rejected" in bare
     assert redact("2026-12-14 10:15:30 price 12:34") == "2026-12-14 10:15:30 price 12:34"  # times are not tokens
+
+
+def test_free_gb_measures_the_nearest_existing_folder(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(common.shutil, "disk_usage", lambda p: seen.append(p) or SimpleNamespace(free=12.5e9))
+    assert common.free_gb(tmp_path / "not" / "yet" / "there") == 12.5
+    assert seen == [tmp_path]

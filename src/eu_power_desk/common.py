@@ -6,6 +6,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import sys
 import time
 from collections import Counter
@@ -154,6 +155,13 @@ class Fetcher:
         raise RuntimeError(
             redact(f"{self.name}: gave up after {self.max_tries} tries on {url} ({last_err})")
         )
+
+
+def free_gb(path: Path = DATA) -> float:
+    """Free space in GB on the disk that holds `path` (or its nearest existing parent folder)."""
+    while not path.exists():
+        path = path.parent
+    return shutil.disk_usage(path).free / 1e9
 
 
 def write_bytes_atomic(path: Path, content: bytes) -> None:
