@@ -2,7 +2,8 @@
 
 Jobs and their times (Berlin wall clock; D = tomorrow, the delivery day):
   fcr       08:47          regelleistung results (fcr.main, incremental); alert unless D's 6 German blocks are in
-  forecast  09:47, 10:17, 10:47   A0 and A0_EPF for D from prices known before 11:30, written to
+  forecast  09:47, 10:17, 10:47   A0, A0_EPF and A3_NOCOV (Chronos-2 zero-shot, price only) for D from prices
+                           known before 11:30, written to
                            data/live/forecasts/D/, stamped (RFC 3161 + OTS); skipped once an on-time stamp exists
   load      10:17          ENTSO-E A65 load forecasts for D
   prices    13:17, 14:07   ENTSO-E A44 prices for yesterday .. D; alert from 14:00 if D is incomplete
@@ -15,6 +16,7 @@ Forecast files hold ENTSO-E-derived values: they stay private; only hashes, toke
 
 Alerts and the daily heartbeat go to Telegram (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID in .env), redacted.
 Run: uv run python -m eu_power_desk.daily JOB [--day YYYY-MM-DD]
+(forecast defaults to the first day whose 11:30 decision is still ahead; the other jobs to tomorrow)
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from pathlib import Path
 import httpx
 import pandas as pd
 
-from . import a0, entsoe, fcr, scoring, stamp
+from . import a0, a3, entsoe, fcr, scoring, stamp
 from .calendars import day_hours
 from .common import (BERLIN, DATA, USER_AGENT, Fetcher, berlin_ts, env, now_utc, redact, setup_logging,
                      write_bytes_atomic, write_parquet)
@@ -41,10 +43,22 @@ BACKFILL_PRICES = DATA / "entsoe" / "da_price.parquet"
 FCR_DE = DATA / "fcr" / "fcr_de_price.parquet"
 PRICE_COLS = ["zone", "delivery_date", "event_ts", "resolution_min", "price_eur_mwh", "available_ts"]
 LIVE_MODELS = {m: a0.MODELS[m] for m in a0.REFERENCES}  # the two reported floors
+CHRONOS = "A3_NOCOV"  # Chronos-2 zero-shot, price only: the variant that won on validation (no training, so no refits)
+ALL_MODELS = [*LIVE_MODELS, CHRONOS]
 MIN_MARGIN_S = 900  # alert when the first token is less than 15 min before the decision
 PRICE_ALERT_FROM = (14, 0)  # Berlin; before this, missing prices for D are normal
 FCR_BLOCKS = 6
 HISTORY_DAYS = 70  # A0 needs D-7 plus 28 days of errors at lag 7 (35 days); the rest is slack
+CHRONOS_DAYS = a3.CONTEXT // 96 + 2  # Chronos-2's context: 8192 quarter-hours = 85.3 days
+_pipeline = None
+
+
+def chronos_pipeline():
+    """Chronos-2, loaded once per process (pinned weights from the Hugging Face cache)."""
+    global _pipeline
+    if _pipeline is None:
+        _pipeline = a3.load_pipeline()
+    return _pipeline
 
 
 def berlin_now() -> datetime:
@@ -53,6 +67,12 @@ def berlin_now() -> datetime:
 
 def tomorrow() -> date:
     return berlin_now().date() + timedelta(days=1)
+
+
+def next_forecast_day() -> date:
+    """The first delivery day whose decision is still ahead: tomorrow until 11:30, then the day after."""
+    d = tomorrow()
+    return d if now_utc() < decision_ts(d) else d + timedelta(days=1)
 
 
 # ---------------------------------------------------------------- Telegram
@@ -216,13 +236,21 @@ def forecast_job(d: date, log, fetch: bool = True) -> list[str]:
         except Exception as e:
             log.warning("forecast: price refresh failed, using stored prices: %s", redact(str(e))[:300])
     deadline = decision_ts(d)
-    prices = asof_prices(deadline)
-    prices = prices[prices["delivery_date"] >= d - timedelta(days=HISTORY_DAYS)]
+    known = asof_prices(deadline)
+    prices = known[known["delivery_date"] >= d - timedelta(days=HISTORY_DAYS)]
     fc, skipped = a0.run(prices, [d], models=LIVE_MODELS)
+    alerts = []
+    try:  # Chronos-2 must never cost the baselines their on-time stamp
+        ctx = known[known["delivery_date"] >= d - timedelta(days=CHRONOS_DAYS)]
+        fc3, skipped3 = a3.run(ctx, [d], chronos_pipeline(), model=CHRONOS, with_covariates=False)
+        fc, skipped = pd.concat([fc, fc3], ignore_index=True), skipped + skipped3
+    except Exception as e:
+        log.error("forecast %s: %s failed:\n%s", d, CHRONOS, redact(traceback.format_exc()))
+        alerts.append(f"forecast {d}: {CHRONOS} failed ({redact(f'{type(e).__name__}: {e}')[:200]}); baselines only")
     if (fc["inputs_available_max"] >= deadline).any():
         raise LeakageError(f"forecast {d} used a price published after the decision time")
     created = now_utc()
-    path = LIVE / "forecasts" / str(d) / f"a0_{d}_{created:%Y%m%dT%H%M%SZ}.csv"
+    path = LIVE / "forecasts" / str(d) / f"forecast_{d}_{created:%Y%m%dT%H%M%SZ}.csv"
     path.parent.mkdir(parents=True, exist_ok=True)
     out = fc.assign(**{c: fc[c].map(lambda t: t.isoformat()) for c in ("event_ts", "issued_ts", "inputs_available_max")})
     out.to_csv(path, index=False, float_format="%.4f", lineterminator="\n")
@@ -230,9 +258,9 @@ def forecast_job(d: date, log, fetch: bool = True) -> list[str]:
     first = s["first_gen_time"]
     margin = (deadline - pd.Timestamp(first)).total_seconds() if first is not None else None
     zones = fc.groupby("zone")["model"].nunique()
-    complete = int((zones == len(LIVE_MODELS)).sum())
+    complete = int((zones == len(ALL_MODELS)).sum())
     row = {
-        "delivery_date": str(d), "stage": "DA", "models": "+".join(LIVE_MODELS), "file": path.relative_to(LIVE).as_posix(),
+        "delivery_date": str(d), "stage": "DA", "models": "+".join(sorted(fc["model"].unique())), "file": path.relative_to(LIVE).as_posix(),
         "sha256": s["sha256"], "rows": len(fc), "zones_complete": complete, "skipped": len(skipped),
         "first_gen_time": first.isoformat() if first else "", "deadline": deadline.isoformat(),
         "margin_s": margin if margin is not None else "", "on_time": bool(margin is not None and margin > 0),
@@ -242,7 +270,6 @@ def forecast_job(d: date, log, fetch: bool = True) -> list[str]:
     }
     append_csv(LIVE / "decision_log.csv", pd.DataFrame([row]))
     log.info("REPORT forecast %s: %s", d, row)
-    alerts = []
     if not row["on_time"]:
         alerts.append(f"forecast {d}: MISSED, no verified token before {deadline.tz_convert(BERLIN):%H:%M} Berlin "
                       f"(tokens: {s['tsa_ok'] or 'none'}; failed: {s['tsa_failed']})")
@@ -323,7 +350,7 @@ def main() -> None:
     p.add_argument("--no-notify", action="store_true", help="log alerts instead of sending them")
     a = p.parse_args()
     log = setup_logging("daily")
-    d = a.day or tomorrow()
+    d = a.day or (next_forecast_day() if a.job == "forecast" else tomorrow())
     send = (lambda text: log.info("ALERT (not sent) %s", text)) if a.no_notify else (lambda text: notify(text, log))
     try:
         heartbeat_text = None

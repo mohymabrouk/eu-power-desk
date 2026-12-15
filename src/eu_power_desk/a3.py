@@ -122,7 +122,8 @@ def run(prices: pd.DataFrame, days: list[date], pipeline=None, model: str = "A3"
         fc, s = run_zone(z, prices[prices["zone"] == z], hol, days, pipeline, model, with_covariates, context)
         out.append(fc)
         skipped += s
-    return pd.concat([f for f in out if len(f)], ignore_index=True), skipped
+    out = [f for f in out if len(f)]
+    return (pd.concat(out, ignore_index=True) if out else pd.DataFrame()), skipped
 
 
 def main() -> None:

@@ -10,6 +10,7 @@ from eu_power_desk import daily, scoring, stamp
 from eu_power_desk.common import UTC, berlin_ts
 from eu_power_desk.features import decision_ts
 from test_a0 import make_prices, noisy
+from test_a3 import FakeChronos
 from test_entsoe import a44_xml
 
 LOG = logging.getLogger("test_daily")
@@ -32,6 +33,7 @@ def live(tmp_path, monkeypatch):
                 "tsa_ok": ["digicert", "sectigo"], "tsa_failed": {"freetsa": "HTTP 500"}, "ots_calendars": 4}
 
     monkeypatch.setattr(daily.stamp, "stamp", fake_stamp)
+    monkeypatch.setattr(daily, "chronos_pipeline", FakeChronos)  # never load the real weights in tests
     return clock, token
 
 
@@ -77,13 +79,34 @@ def test_forecast_is_written_stamped_logged_and_not_repeated(live, monkeypatch):
     r = dl.iloc[0]
     assert r["margin_s"] == pytest.approx((decision_ts(D) - clock["now"]).total_seconds() - 5)
     fc = daily.read_forecast(daily.LIVE / r["file"])
-    assert set(fc["model"]) == {"A0", "A0_EPF"} and len(fc) == 2 * 96
+    assert set(fc["model"]) == {"A0", "A0_EPF", "A3_NOCOV"} and len(fc) == 3 * 96
+    assert r["models"] == "A0+A0_EPF+A3_NOCOV" and r["zones_complete"] == 1
     assert (fc["inputs_available_max"] < decision_ts(D)).all()
     assert stamp.sha256_file(daily.LIVE / r["file"]) == r["sha256"]
     assert alerts == []
 
     clock["now"] += timedelta(minutes=30)  # the 10:17 retry finds the on-time forecast and does nothing
     assert daily.forecast_job(D, LOG, fetch=False) == [] and token["calls"] == 1 and len(daily.read_log()) == 1
+
+
+def test_forecast_day_skips_a_decision_already_past(monkeypatch):
+    for (h, m), expected in (((9, 47), D), ((11, 29), D), ((11, 30), D + timedelta(days=1)),
+                             ((13, 25), D + timedelta(days=1))):
+        monkeypatch.setattr(daily, "now_utc", lambda: berlin_ts(D - timedelta(days=1), h, m))
+        assert daily.next_forecast_day() == expected
+
+
+def test_chronos_failure_still_stamps_the_baselines_and_alerts(live, monkeypatch):
+    monkeypatch.setattr(daily.entsoe, "ZONES", {"DE-LU": "10Y1001A1001A82H"})
+
+    def broken():
+        raise OSError("weights not found")
+    monkeypatch.setattr(daily, "chronos_pipeline", broken)
+    alerts = daily.forecast_job(D, LOG, fetch=False)
+    r = daily.read_log().iloc[0]
+    assert r["on_time"] == True and r["models"] == "A0+A0_EPF" and r["zones_complete"] == 0  # noqa: E712
+    assert any("A3_NOCOV failed (OSError: weights not found); baselines only" in a for a in alerts)
+    assert any("0/1 zones complete" in a for a in alerts)  # so the next run tries again
 
 
 def test_incomplete_forecast_is_retried_and_the_best_one_scored(live):
@@ -143,7 +166,7 @@ def test_score_matches_direct_crps_and_runs_once(live, monkeypatch):
     assert alerts == [] and "1/1 on time" in beat and "CRPS 2026-12-16" in beat
 
     daily.score_job(LOG, upgrade=False)
-    assert len(pd.read_csv(daily.LIVE / "scores.csv")) == 2  # not scored twice
+    assert len(pd.read_csv(daily.LIVE / "scores.csv")) == 3  # one row per model, not scored twice
 
 
 def test_a_forecast_edited_after_stamping_is_refused(live):
