@@ -1,3 +1,4 @@
+import logging
 from datetime import date
 from types import SimpleNamespace
 
@@ -54,3 +55,15 @@ def test_free_gb_measures_the_nearest_existing_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(common.shutil, "disk_usage", lambda p: seen.append(p) or SimpleNamespace(free=12.5e9))
     assert common.free_gb(tmp_path / "not" / "yet" / "there") == 12.5
     assert seen == [tmp_path]
+
+
+def test_logging_keeps_request_urls_with_tokens_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(common, "DATA", tmp_path)
+    logger = common.setup_logging("test_quiet_http")
+    try:
+        assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING  # its INFO lines carry full URLs
+        assert logging.getLogger("httpcore").getEffectiveLevel() >= logging.WARNING
+    finally:
+        for h in logger.handlers:
+            h.close()
+        logger.handlers.clear()

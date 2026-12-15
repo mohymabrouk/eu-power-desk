@@ -23,6 +23,16 @@ uv run python -m eu_power_desk.stamp --verify FILE    # check the tokens and the
 uv run python -m eu_power_desk.daily JOB              # prices | load | fcr | forecast | score (times in daily.py)
 ```
 
+Live jobs on the server (Linux, one machine only: the decision log is append-only). The systemd timers in
+`deploy/systemd/` run them at Berlin times (DST handled) and serialise them with a lock file:
+
+```bash
+sudo cp deploy/systemd/eu-* /etc/systemd/system/ && sudo systemctl daemon-reload
+sudo systemctl enable --now eu-fcr.timer eu-load.timer eu-forecast.timer eu-prices.timer eu-score.timer
+systemctl list-timers 'eu-*'                            # next runs
+journalctl -u 'eu-daily@*' --since today                # what ran
+```
+
 `prereg/v1.yaml` is the pre-registration template. It stays a draft until the validation work is done; the test
 window opens only after its OpenTimestamps proof is in a Bitcoin block.
 
@@ -33,6 +43,7 @@ window opens only after its OpenTimestamps proof is in a Bitcoin block.
 | `docs/` | Requirements and design notes (local only, git-ignored) |
 | `src/eu_power_desk/` | Code |
 | `prereg/` | Pre-registration (hypotheses, tests, kill criteria), stamped before the test run |
+| `deploy/systemd/` | Timers for the live jobs on the server |
 | `tests/` | Logic tests (run on every push) and data contracts (local only) |
 | `data/` | Downloaded and derived data (git-ignored) |
 

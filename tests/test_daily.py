@@ -22,6 +22,7 @@ def live(tmp_path, monkeypatch):
     """Backfill and live store in tmp_path; the clock at 09:47 Berlin on D-1; stamps faked (no network)."""
     monkeypatch.setattr(daily, "LIVE", tmp_path / "live")
     monkeypatch.setattr(daily, "BACKFILL_PRICES", tmp_path / "da_price.parquet")
+    monkeypatch.setattr(daily, "FCR_DE", tmp_path / "fcr_de_price.parquet")
     make_prices(date(2026, 10, 1), D - timedelta(days=1), noisy()).to_parquet(tmp_path / "da_price.parquet")
     clock = {"now": berlin_ts(D - timedelta(days=1), 9, 47)}
     monkeypatch.setattr(daily, "now_utc", lambda: clock["now"])
@@ -164,6 +165,7 @@ def test_score_matches_direct_crps_and_runs_once(live, monkeypatch):
         expect = scoring.crps(y, g[scoring.QCOLS].to_numpy()).mean()
         assert sc.set_index("model").loc[model, "loss"] == pytest.approx(expect, rel=1e-9)
     assert alerts == [] and "1/1 on time" in beat and "CRPS 2026-12-16" in beat
+    assert "2026-12-16 in the live store: prices 1/10 zones, load forecasts 0/10 zones, FCR 0/6" in beat
 
     daily.score_job(LOG, upgrade=False)
     assert len(pd.read_csv(daily.LIVE / "scores.csv")) == 3  # one row per model, not scored twice
@@ -214,3 +216,14 @@ def test_first_seen_is_when_each_response_arrived(tmp_path, monkeypatch):
     assert problems == {} and len(rows) == 2 * 96
     assert seen["DE-LU"] == pd.Timestamp("2026-12-15 12:02", tz=UTC) and seen["FR"] == pd.Timestamp("2026-12-15 12:04", tz=UTC)
     assert len(list((tmp_path / "raw").rglob("*.xml.gz"))) == 2
+
+
+def test_prices_job_stops_fetching_once_tomorrow_is_in_for_every_zone(live, monkeypatch):
+    calls = []
+    monkeypatch.setattr(daily, "fetch_entsoe", lambda *a: calls.append(a) or (pd.DataFrame(), {"FR": "no data"}))
+    zones = list(daily.entsoe.ZONES)
+    daily.LIVE.mkdir(parents=True)
+    pd.concat([make_prices(D, D, noisy(), zone=z) for z in zones[:-1]]).to_parquet(daily.LIVE / "price.parquet")
+    assert daily.prices_job(LOG) and len(calls) == 1  # one zone still missing: fetch (and report what came back)
+    pd.concat([make_prices(D, D, noisy(), zone=z) for z in zones]).to_parquet(daily.LIVE / "price.parquet")
+    assert daily.prices_job(LOG) == [] and len(calls) == 1  # all in: the 15-min retries do nothing

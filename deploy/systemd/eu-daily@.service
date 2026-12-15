@@ -1,0 +1,16 @@
+# One daily job (%i = prices | load | fcr | forecast | score), started by the eu-*.timer units.
+# Install: see README ("Live jobs on the server"). Logs: data/logs/daily.log and `journalctl -u eu-daily@JOB`.
+[Unit]
+Description=eu_power_desk daily job: %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/eu_power_desk
+# Chronos-2 weights come from the local cache (pinned revision): no Hugging Face call at forecast time.
+Environment=HF_HUB_OFFLINE=1
+# One lock for all jobs: they never write the live store at the same time (waits up to 20 min).
+ExecStart=/usr/bin/flock -w 1200 /home/ubuntu/eu_power_desk/data/.daily.lock /home/ubuntu/.local/bin/uv run --no-sync python -m eu_power_desk.daily %i
+TimeoutStartSec=45min

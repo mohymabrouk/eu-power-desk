@@ -1,0 +1,12 @@
+[Unit]
+Description=eu_power_desk fcr: 08:47 and 10:47 Berlin
+
+[Timer]
+OnCalendar=*-*-* 08:47:00 Europe/Berlin
+OnCalendar=*-*-* 10:47:00 Europe/Berlin
+AccuracySec=1s
+Persistent=true
+Unit=eu-daily@fcr.service
+
+[Install]
+WantedBy=timers.target

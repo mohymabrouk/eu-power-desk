@@ -63,6 +63,10 @@ def berlin_ts(d: date, hour: int, minute: int = 0) -> datetime:
 
 
 def setup_logging(name: str) -> logging.Logger:
+    # httpx logs every request URL at INFO, and a Telegram URL holds the bot token: keep those lines off
+    # even if a library configures the root logger.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     (DATA / "logs").mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger(name)
     if logger.handlers:

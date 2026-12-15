@@ -1,15 +1,20 @@
 """Daily live jobs: log live data with the time we first saw it, issue stamped baseline forecasts, score them.
 
-Jobs and their times (Berlin wall clock; D = tomorrow, the delivery day):
-  fcr       08:47          regelleistung results (fcr.main, incremental); alert unless D's 6 German blocks are in
-  forecast  09:47, 10:17, 10:47   A0, A0_EPF and A3_NOCOV (Chronos-2 zero-shot, price only) for D from prices
-                           known before 11:30, written to
-                           data/live/forecasts/D/, stamped (RFC 3161 + OTS); skipped once an on-time stamp exists
-  load      10:17          ENTSO-E A65 load forecasts for D
-  prices    13:17, 14:07   ENTSO-E A44 prices for yesterday .. D; alert from 14:00 if D is incomplete
-  score     14:17          CRPS of every on-time forecast whose prices are complete; heartbeat; OTS upgrades
+Jobs and their times (Berlin wall clock, systemd timers in deploy/systemd/; D = tomorrow, the delivery day):
+  fcr       08:47, 10:47   regelleistung results (fcr.main, incremental); alert unless D's 6 German blocks are in
+  forecast  14:22, 15:22 (first tries, for the day after tomorrow, once its D-1 prices are out) and
+            09:47, 10:17, 10:47 (retries, for tomorrow): A0, A0_EPF and A3_NOCOV (Chronos-2 zero-shot, price
+                           only) for the first day whose 11:30 decision is ahead, from prices known before that
+                           decision, written to data/live/forecasts/D/, stamped (RFC 3161 + OTS); skipped once
+                           an on-time stamp covers every zone
+  load      10:17, 11:07   ENTSO-E A65 load forecasts for D (due 10:00; must be seen before 11:30 to count)
+  prices    13:17 .. 15:02 every 15 min: ENTSO-E A44 prices for yesterday .. D; does nothing once D is in for
+                           every zone; alert from 14:00 while D is incomplete
+  score     15:32          CRPS of every on-time forecast whose prices are complete; OTS upgrades; heartbeat
+                           (on-time record, latest token, CRPS, and what the store holds for D)
+The timers serialise the jobs with one lock file, so two jobs never write the live store at once.
 
-Point-in-time: live rows get available_ts = the time this PC first saw the value (pit_quality live_logged),
+Point-in-time: live rows get available_ts = the time this machine first saw the value (pit_quality live_logged),
 so a value fetched late is honestly late. Each fetch keeps its raw response under data/raw/entsoe_live/.
 A forecast counts only with a verified RFC 3161 token dated before 11:30 on D-1 (decision_log.csv).
 Forecast files hold ENTSO-E-derived values: they stay private; only hashes, tokens and scores may be published.
@@ -156,11 +161,22 @@ def expected_rows(d: date, resolution_min: int) -> int:
     return int(day_hours(d) * 60 / resolution_min)
 
 
+def count_on(path: Path, d: date, column: str = "zone") -> int:
+    """Distinct values of `column` stored in `path` for delivery day d (0 if the file doesn't exist yet)."""
+    if not path.exists():
+        return 0
+    df = pd.read_parquet(path, columns=["delivery_date", column])
+    return df.loc[df["delivery_date"] == d, column].nunique()
+
+
 # ---------------------------------------------------------------- jobs (each returns its alert lines)
 
 def prices_job(log) -> list[str]:
     today = berlin_now().date()
     d = today + timedelta(days=1)
+    if count_on(LIVE / "price.parquet", d) == len(entsoe.ZONES):  # the timer retries every 15 min until then
+        log.info("prices: %s already in for every zone, nothing to do", d)
+        return []
     raw, problems = fetch_entsoe("price", today - timedelta(days=1), d, log)
     if raw.empty:
         return [f"prices: ENTSO-E returned nothing ({problems})"]
@@ -340,6 +356,10 @@ def heartbeat(dl: pd.DataFrame, scores_path: Path) -> str:
         d = sc["delivery_date"].max()
         mean = sc[sc["delivery_date"] == d].groupby("model")["loss"].mean()
         lines.append(f"CRPS {d}, mean of zones: " + ", ".join(f"{m} {v:.2f}" for m, v in mean.items()))
+    d = tomorrow()
+    lines.append(f"{d} in the live store: prices {count_on(LIVE / 'price.parquet', d)}/10 zones, "
+                 f"load forecasts {count_on(LIVE / 'load.parquet', d)}/10 zones, "
+                 f"FCR {count_on(FCR_DE, d, 'block_start_ts')}/{FCR_BLOCKS} German blocks")
     return "\n".join(lines)
 
 
