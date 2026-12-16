@@ -30,6 +30,7 @@ G21 = np.array([0.01, *np.round(np.arange(0.05, 0.951, 0.05), 2), 0.99])
 QCOLS = [f"q{round(t * 100):02d}" for t in G21]  # q01, q05, q10, ..., q95, q99
 INTERVALS = {"PI80": ("q10", "q90", 0.80), "PI90": ("q05", "q95", 0.90)}
 
+WARMUP = (date(2025, 6, 1), date(2025, 9, 30))  # rolling out-of-sample forecasts for recalibration and scenarios only
 VALIDATION = (date(2025, 10, 1), date(2026, 2, 28))
 TEST = (date(2026, 3, 1), date(2026, 11, 30))
 PREREG = ROOT / "prereg" / "v1.yaml"  # unlocks the test window once its .ots proof is in a Bitcoin block

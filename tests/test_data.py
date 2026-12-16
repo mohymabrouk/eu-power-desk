@@ -8,9 +8,9 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
-from eu_power_desk import a0, a1, battery, entsoe, features, scoring, weather
+from eu_power_desk import a0, a1, battery, entsoe, features, recal, scoring, weather
 from eu_power_desk.calendars import day_hours
-from eu_power_desk.common import DATA, berlin_ts
+from eu_power_desk.common import DATA, DECISIONS, berlin_ts
 
 
 def table(*parts):
@@ -165,15 +165,27 @@ def test_a0_reported_crps_recomputed_by_hand():
         assert daily.mean() == pytest.approx(summary.loc[("NL", model), "crps"], rel=1e-9)
 
 
-# ---------------------------------------------------------------- forecast tables of every arm (validation)
+# ---------------------------------------------------------------- forecast tables of every arm (validation, warm-up)
 
 # Table -> the models it holds: a0 has both floors plus the NAIVE_D1 check, a3 has Chronos-2 with and without
-# calendar covariates. A model name lives in one table only (the arms concatenate the tables for scoring).
+# calendar covariates. A model name lives in one validation table only (the arms concatenate the tables for scoring).
+# *_warmup: the same models on scoring.WARMUP. Models *_FCR are issued at the FCR decision, all others at the DA one.
 FORECASTS = {
     "a0_validation": {"A0", "A0_EPF", "NAIVE_D1"},
     "a1_validation": {"A1"},
     "a2_validation": {"A2"},
     "a3_validation": {"A3", "A3_NOCOV"},
+    "a1_weather_validation": {"A1_WX"},
+    "a2_weather_validation": {"A2_WX"},
+    "a2_weather_fcr_validation": {"A2_WX_FCR"},
+    "recal_validation": {f"{m}_CAL" for m in recal.SOURCES},
+    "a1_warmup": {"A1"},
+    "a1_weather_warmup": {"A1_WX"},
+    "a2_warmup": {"A2"},
+    "a2_weather_warmup": {"A2_WX"},
+    "a2_weather_fcr_warmup": {"A2_WX_FCR"},
+    "a3_warmup": {"A3_NOCOV"},
+    "recal_warmup": {f"{m}_CAL" for m in recal.SOURCES},
 }
 QUANTILES = ["q01", *(f"q{k:02d}" for k in range(5, 100, 5)), "q99"]  # G21 written out again, not read from scoring
 FORECAST_COLUMNS = ["model", "zone", "delivery_date", "event_ts", "issued_ts", "inputs_available_max", *QUANTILES]
@@ -185,6 +197,13 @@ A3_BELOW_FLOOR = pytest.mark.xfail(strict=True, reason="A3 q01 below the SDAC pr
 
 def forecast_table(name: str) -> pd.DataFrame:
     return table("forecasts", f"{name}.parquet")
+
+
+def forecast_days(name: str) -> list[date]:
+    if name.endswith("_validation"):
+        return scoring.days_between(*scoring.VALIDATION)
+    days = scoring.days_between(*scoring.WARMUP)
+    return days[recal.MIN_DAYS:] if name == "recal_warmup" else days  # recalibration needs some past errors first
 
 
 @pytest.mark.parametrize("name", FORECASTS)
@@ -208,10 +227,10 @@ def test_forecast_quantiles_finite_and_non_decreasing(name):
 
 
 @pytest.mark.parametrize("name", FORECASTS)
-def test_forecast_covers_every_validation_zone_day(name):
-    """Every model, zone and validation day, nothing from the locked test window, rows per day as the DST calendar."""
+def test_forecast_covers_every_zone_day(name):
+    """Every model, zone and day of the table's window, nothing from the locked test window, rows per day as the DST calendar."""
     fc = forecast_table(name)
-    days = scoring.days_between(*scoring.VALIDATION)
+    days = forecast_days(name)
     assert set(fc["delivery_date"]) == set(days)
     assert not fc["delivery_date"].between(*scoring.TEST).any()
     assert set(fc["zone"]) == set(entsoe.ZONES)
@@ -231,14 +250,18 @@ def test_forecast_quarter_hours_lie_in_their_berlin_day(name):
 
 @pytest.mark.parametrize("name", FORECASTS)
 def test_forecast_point_in_time(name):
-    """issued_ts is the DA decision (11:30 Berlin on D-1), as every arm sets it in the backtest; every input was public
+    """issued_ts is the arm's decision on D-1 (DA 11:30 Berlin; FCR 07:30 for the *_FCR models); every input was public
     strictly before it (TS1). inputs_available_max is the newest price publication before the decision (every arm uses
-    D-1's prices), checked against da_price. Each target price was published after the forecast was issued."""
+    D-1's prices), checked against da_price, or later where a weather run came in after it. Each target price was
+    published after the forecast was issued."""
     fc = forecast_table(name)
     prices = table("entsoe", "da_price.parquet")[["zone", "event_ts", "available_ts"]]
     days = sorted(fc["delivery_date"].unique())
     decision = {d: decision_by_hand(d) for d in days}
-    assert (fc["issued_ts"] == pd.to_datetime(fc["delivery_date"].map(decision), utc=True)).all()
+    fcr = fc["model"].str.contains("_FCR")
+    at_fcr = fc.loc[fcr, "delivery_date"].map({d: berlin_ts(d - timedelta(days=1), *DECISIONS["FCR"]) for d in days})
+    assert (fc.loc[fcr, "issued_ts"] == pd.to_datetime(at_fcr, utc=True)).all()
+    assert (fc.loc[~fcr, "issued_ts"] == pd.to_datetime(fc.loc[~fcr, "delivery_date"].map(decision), utc=True)).all()
     assert (fc["inputs_available_max"] < fc["issued_ts"]).all()
 
     newest = []
@@ -246,8 +269,11 @@ def test_forecast_point_in_time(name):
         pub = zp["available_ts"].drop_duplicates().sort_values(ignore_index=True)
         newest += [(zone, d, pub.iloc[pub.searchsorted(decision[d]) - 1]) for d in days]  # last one < decision
     newest = pd.DataFrame(newest, columns=["zone", "delivery_date", "newest"])
-    got = fc[["zone", "delivery_date", "inputs_available_max"]].merge(newest, on=["zone", "delivery_date"], how="left")
-    assert (got["inputs_available_max"] == got["newest"]).all()
+    got = fc[["model", "zone", "delivery_date", "inputs_available_max"]].merge(newest, on=["zone", "delivery_date"],
+                                                                               how="left")
+    wx = got["model"].str.contains("_WX")  # no price is published between 07:30 and 11:30: same newest for both stages
+    assert (got["inputs_available_max"] >= got["newest"]).all()
+    assert (got["inputs_available_max"] == got["newest"])[~wx].all()
 
     target = fc[["zone", "event_ts", "issued_ts"]].merge(prices, on=["zone", "event_ts"], how="left",
                                                           validate="many_to_one")
@@ -268,7 +294,7 @@ def test_forecast_quantiles_within_sdac_price_limits(name):
 def test_forecast_tables_line_up_for_scoring():
     """Every model of every arm forecasts the same (zone, quarter-hour) keys, so scoring on common days loses no day
     for want of a forecast; no model name appears in two tables."""
-    found = [n for n in FORECASTS if (DATA / "forecasts" / f"{n}.parquet").exists()]
+    found = [n for n in FORECASTS if n.endswith("_validation") and (DATA / "forecasts" / f"{n}.parquet").exists()]
     if len(found) < 2:
         pytest.skip("fewer than two local forecast tables")
     ref, owner = None, {}

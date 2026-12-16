@@ -122,3 +122,38 @@ def test_weather_arms_refuse_leaky_weather(data):
     with pytest.raises(features.LeakageError):
         a2.run(leaky, prices, DAYS, params=FAST, workers=1, with_weather=True)
     assert decision_ts(DAYS[0]) == panel.loc[panel["delivery_date"] == DAYS[0], "decision_ts"].iloc[0]
+
+
+def test_training_holes_and_recent_windows_drop_the_right_labels(data):
+    """--gap and --recent: a wild label inside the hole (or before the recent window) must not reach the model."""
+    w, prices, _ = data
+    hole = (date(2025, 9, 1), date(2025, 10, 10))
+    wild = prices.assign(price_eur_mwh=prices["price_eur_mwh"].where(~prices["delivery_date"].between(
+        hole[0], hole[1] - timedelta(days=8)), 2000.0))  # ends 8 days early, so no lag of a later row sees it
+    run = lambda p, **kw: a2.run(panel_of(p, w), p, DAYS, params=FAST, workers=1, with_weather=True, **kw)[0]  # noqa: E731
+    for kw in ({"hole": hole}, {"train_days": (DAYS[0] - hole[1]).days}):
+        pd.testing.assert_frame_equal(run(prices, **kw), run(wild, **kw))
+    assert not np.allclose(run(prices)[QCOLS], run(wild)[QCOLS])  # positive control: the full window does see it
+
+
+def test_gap_mirrors_the_locked_test_window():
+    assert (a2.GAP[1] - a2.GAP[0]) == (scoring.TEST[1] - scoring.TEST[0])
+    assert a2.GAP[1] == scoring.VALIDATION[0] - timedelta(days=1)
+    assert scoring.WARMUP[1] == a2.GAP[1] and scoring.WARMUP[0] > features.FIRST_DAY
+
+
+def test_fcr_stage_forecast_is_issued_at_0730_without_the_0z_run(data):
+    """A2_WX_FCR: decision 07:30, the 12z D-2 run (public the evening before); the 00z D-1 run must not be used."""
+    w, prices, _ = data
+    base = features.build(prices, make_load(FIRST, LAST), ALL, stages=("FCR",))
+    night = wx_table(w).assign(stage="FCR", available_ts=lambda f: f["available_ts"] - pd.Timedelta(hours=11))
+    both = lambda da: features.add_weather(base, pd.concat([night, da], ignore_index=True))  # noqa: E731
+    kw = dict(params=FAST, workers=1, with_weather=True, stage="FCR", name="A2_WX_FCR")
+    fc, skipped = a2.run(both(wx_table(w)), prices, DAYS, **kw)
+    assert skipped == [] and set(fc["model"]) == {"A2_WX_FCR"}
+    assert (fc["issued_ts"] == fc["delivery_date"].map(lambda d: decision_ts(d, "FCR"))).all()
+    assert (fc["inputs_available_max"] < fc["issued_ts"]).all()
+    other = a2.run(both(wx_table({k: 99.0 for k in w})), prices, DAYS, **kw)[0]
+    pd.testing.assert_frame_equal(fc, other)
+    with pytest.raises(ValueError, match="stages"):
+        a2.run(both(wx_table(w)), prices, DAYS, params=FAST, workers=1, with_weather=True)

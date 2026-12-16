@@ -14,10 +14,12 @@
 Run: uv run python -m eu_power_desk.a3   (validation window; the test window stays locked; ~65 min on 8 cores:
 51 with covariates, 14 without)
 Writes data/forecasts/a3_validation.parquet (A3 and A3_NOCOV) and data/scores/a3_validation_*.
+--warmup: A3_NOCOV on scoring.WARMUP only -> data/forecasts/a3_warmup.parquet (past errors for recal.py, the battery).
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import time
 from datetime import date, timedelta
@@ -127,8 +129,11 @@ def run(prices: pd.DataFrame, days: list[date], pipeline=None, model: str = "A3"
 
 
 def main() -> None:
+    p = argparse.ArgumentParser(description="A3 Chronos-2 zero-shot on validation")
+    p.add_argument("--warmup", action="store_true", help="A3_NOCOV on scoring.WARMUP only (not scored)")
+    warmup = p.parse_args().warmup
     log = setup_logging("a3")
-    days = scoring.days_between(*scoring.VALIDATION)
+    days = scoring.days_between(*(scoring.WARMUP if warmup else scoring.VALIDATION))
     prices = pd.read_parquet(DATA / "entsoe" / "da_price.parquet",
                              columns=["zone", "delivery_date", "event_ts", "resolution_min", "price_eur_mwh",
                                       "available_ts"])
@@ -136,7 +141,7 @@ def main() -> None:
     pipeline = load_pipeline()
     zones = prices["zone"].nunique()
     fcs, problems, timing = [], [], {}
-    for model, cov in (("A3", True), ("A3_NOCOV", False)):
+    for model, cov in (("A3_NOCOV", False),) if warmup else (("A3", True), ("A3_NOCOV", False)):
         t0 = time.time()
         fc, skipped = run(prices, days, pipeline, model, cov)
         timing[model] = round(time.time() - t0)
@@ -145,7 +150,12 @@ def main() -> None:
         problems += [f"{model}: {p}" for p in a1.checks(fc, days, zones)]
         fcs.append(fc)
     fc = pd.concat(fcs, ignore_index=True)
-    write_parquet(fc, OUT / "a3_validation.parquet")
+    write_parquet(fc, OUT / f"a3_{'warmup' if warmup else 'validation'}.parquet")
+    if warmup:
+        log.info("REPORT forecast contract: %s", "all checks ok" if not problems else "; ".join(problems))
+        if problems:
+            raise SystemExit("forecast contract failed: " + "; ".join(problems))
+        return
 
     refs = list(a0.REFERENCES)
     others = [pd.read_parquet(OUT / "a0_validation.parquet").query("model in @refs")]

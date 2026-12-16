@@ -27,7 +27,8 @@ Point-in-time: a model refit on day a (used for a .. a+6) is fitted only on days
 11:30 on a-1; a forecast for D uses lag days public before 11:30 on D-1. Each row stores the latest
 available_ts of everything it used. Clock slots as in a0 (DST days: see a0's docstring).
 
-Run: uv run python -m eu_power_desk.a1 [--weather]   (validation, ~20 min on 8 cores; the test window stays locked)
+Run: uv run python -m eu_power_desk.a1 [--weather] [--warmup]   (validation, ~20 min on 8 cores; the test window
+     stays locked; --warmup: scoring.WARMUP only -> data/forecasts/a1_*warmup.parquet, not scored)
 Writes data/forecasts/a1_validation.parquet, data/forecasts/a1_lear_points.parquet, data/scores/a1_validation_*
 (a1_weather_* with --weather).
 """
@@ -349,19 +350,28 @@ def checks(fc: pd.DataFrame, days: list[date], zones: int) -> list[str]:
 def main() -> None:
     p = argparse.ArgumentParser(description="A1 LEAR-QRA on validation")
     p.add_argument("--weather", action="store_true", help="add the zone weather (model A1_WX)")
-    with_weather = p.parse_args().weather
+    p.add_argument("--warmup", action="store_true", help="forecast scoring.WARMUP instead of validation (not scored)")
+    args = p.parse_args()
+    with_weather = args.weather
     name, stem = ("A1_WX", "a1_weather") if with_weather else ("A1", "a1")
     log = setup_logging("a1")
-    days = scoring.days_between(*scoring.VALIDATION)
+    days = scoring.days_between(*(scoring.WARMUP if args.warmup else scoring.VALIDATION))
     prices = pd.read_parquet(DATA / "entsoe" / "da_price.parquet",
                              columns=["zone", "delivery_date", "event_ts", "resolution_min", "price_eur_mwh",
                                       "available_ts"])
     prices = prices[prices["delivery_date"] <= days[-1]]  # nothing after the window is needed (or allowed)
     wx = features.load(("train", "validation"), "DA", with_weather=True) if with_weather else None
     fc, points, skipped, fallbacks = run(prices, days, weather=wx)
+    problems = checks(fc, days, prices["zone"].nunique())
+    if args.warmup:
+        write_parquet(fc, OUT / f"{stem}_warmup.parquet")
+        log.info("REPORT %s warm-up %s .. %s: %d rows, skipped %d %s; contract: %s", name, days[0], days[-1], len(fc),
+                 len(skipped), skipped[:5], "; ".join(problems) or "all checks ok")
+        if problems:
+            raise SystemExit("forecast contract failed: " + "; ".join(problems))
+        return
     write_parquet(fc, OUT / f"{stem}_validation.parquet")
     write_parquet(points, OUT / f"{stem}_lear_points.parquet")
-    problems = checks(fc, days, prices["zone"].nunique())
 
     base = pd.read_parquet(OUT / "a0_validation.parquet")
     base = base[base["model"].isin(a0.REFERENCES)]
