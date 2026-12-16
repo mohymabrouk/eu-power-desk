@@ -239,3 +239,27 @@ def test_score_refuses_test_window():
     fc = fc.assign(delivery_date=fc["delivery_date"] + timedelta(days=150))
     with pytest.raises(RuntimeError, match="pre-registration"):
         scoring.score(fc, actual)
+
+
+def test_holm_matches_the_textbook_steps():
+    # sorted 0.005, 0.01, 0.03, 0.04 -> x4, x3, x2, x1 = 0.02, 0.03, 0.06, 0.04 -> running maximum
+    np.testing.assert_allclose(scoring.holm([0.01, 0.04, 0.03, 0.005]), [0.03, 0.06, 0.06, 0.02])
+    np.testing.assert_allclose(scoring.holm([0.5, 0.9]), [1.0, 1.0])  # capped at 1
+
+
+def test_compare_is_dm_per_zone_plus_one_pooled_test():
+    rng = np.random.default_rng(0)
+    days = scoring.days_between(date(2025, 10, 1), date(2025, 12, 31))
+    rows = []
+    for zone, gain in (("A", 2.0), ("B", 0.0)):
+        ref = rng.gamma(9, 1.5, len(days))
+        rows += [("REF", zone, d, x) for d, x in zip(days, ref)]
+        rows += [("NEW", zone, d, x) for d, x in zip(days, ref - gain + rng.normal(0, 1, len(days)))]
+    daily = pd.DataFrame(rows, columns=["model", "zone", "delivery_date", "loss"])
+    out = scoring.compare(daily, "NEW", "REF").set_index("zone")
+    wide = daily.pivot_table(index=["zone", "delivery_date"], columns="model", values="loss")
+    assert out.loc["A", "p_better"] == scoring.dm_test(wide.loc["A", "REF"], wide.loc["A", "NEW"])["p_b_better"]
+    assert out.loc["A", "p_holm"] < 0.001 and out.loc["B", "p_holm"] > 0.05
+    pooled = wide.groupby("delivery_date").mean()
+    assert np.isclose(out.loc["POOLED", "skill"], 1 - pooled["NEW"].sum() / pooled["REF"].sum())
+    assert np.isnan(out.loc["POOLED", "p_holm"]) and out.loc["POOLED", "T"] == len(days)

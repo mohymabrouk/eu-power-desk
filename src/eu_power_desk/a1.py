@@ -17,16 +17,24 @@ QRA (Nowotarski & Weron 2015): for each hour of the day (its 4 quarter-hours poo
 linear quantile regression of the price on the two LEAR forecasts, fitted on the last 182 days of out-of-sample
 LEAR forecasts, refit every 7 days; the 21 quantiles are then sorted (no crossing).
 
+A1_WX (--weather): the same LEAR-QRA with the zone's weather for D added to every LASSO: the 5 zone means of the 00z
+D-1 run (weather.VARS) at slot q and as 8 three-hour means over the day (LEAR's full-day exogenous vector at the
+run's native resolution), 45 more inputs. Zone means only, no PCA scores: the QRA calibration starts before the PCA's
+last fit day. Days without weather on time are left out of the fits. Everything else is unchanged, so A1_WX vs A1
+measures what weather adds.
+
 Point-in-time: a model refit on day a (used for a .. a+6) is fitted only on days whose prices were public before
 11:30 on a-1; a forecast for D uses lag days public before 11:30 on D-1. Each row stores the latest
 available_ts of everything it used. Clock slots as in a0 (DST days: see a0's docstring).
 
-Run: uv run python -m eu_power_desk.a1   (validation window, ~20 min on 8 cores; the test window stays locked)
-Writes data/forecasts/a1_validation.parquet, data/forecasts/a1_lear_points.parquet, data/scores/a1_validation_*.
+Run: uv run python -m eu_power_desk.a1 [--weather]   (validation, ~20 min on 8 cores; the test window stays locked)
+Writes data/forecasts/a1_validation.parquet, data/forecasts/a1_lear_points.parquet, data/scores/a1_validation_*
+(a1_weather_* with --weather).
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import warnings
 from concurrent.futures import ProcessPoolExecutor
@@ -36,10 +44,11 @@ import numpy as np
 import pandas as pd
 from sklearn.linear_model import LassoLarsIC, QuantileRegressor, lasso_path
 
-from . import a0, calendars, scoring
+from . import a0, calendars, features, scoring
 from .common import DATA, setup_logging, write_parquet
 from .features import decision_ts, slot_matrix, slots, target_index
 from .scoring import G21, QCOLS
+from .weather import VARS
 
 LAGS = (1, 2, 3, 7)
 WINDOWS = (182, 364)
@@ -69,9 +78,10 @@ def from_asinh(z, s):
 # ---------------------------------------------------------------- one zone's data on a full calendar
 
 class ZoneData:
-    """Prices as (calendar days x 96 slots), NaN where missing, with per-day availability and calendar."""
+    """Prices as (calendar days x 96 slots), NaN where missing, with per-day availability and calendar; with `weather`
+    (one zone's DA-stage panel rows) also the weather for each delivery day (days x 96 slots x VARS)."""
 
-    def __init__(self, prices: pd.DataFrame, holidays: set[date]):
+    def __init__(self, prices: pd.DataFrame, holidays: set[date], weather: pd.DataFrame | None = None):
         m, avail = slot_matrix(prices)
         self.days = list(pd.date_range(m.index.min(), m.index.max(), freq="D").date)
         self.pos = {d: i for i, d in enumerate(self.days)}
@@ -80,6 +90,12 @@ class ZoneData:
         self.weekday = np.array([d.weekday() for d in self.days])
         self.holiday = np.array([d in holidays for d in self.days], dtype=float)
         self.hourly = self.m.reshape(len(self.days), 24, 4).mean(axis=2)
+        self.wx = None
+        if weather is not None:
+            by_slot = weather.assign(slot=slots(weather["event_ts"])).groupby(["delivery_date", "slot"])[list(VARS)].mean()
+            self.wx = np.stack([by_slot[v].unstack("slot").reindex(index=self.days, columns=range(96)).ffill(axis=1)
+                                .to_numpy(dtype=float) for v in VARS], axis=2)
+            self.wx_avail = pd.DatetimeIndex(weather.groupby("delivery_date")["avail_nwp"].max().reindex(self.days))
 
     def known(self, cutoff: pd.Timestamp) -> np.ndarray:
         """Days whose prices were public strictly before `cutoff` and are complete."""
@@ -91,13 +107,20 @@ class ZoneData:
         ok = np.ones(len(P), dtype=bool)
         for lag in LAGS:
             ok &= known[P - lag]
+        if self.wx is not None:
+            ok &= np.isfinite(self.wx[P]).all(axis=(1, 2))
         return P[ok]
 
     def inputs(self, P: np.ndarray):
-        """(hourly lags n x 96, slot lags n x 96 x 4, dummies n x 8) for delivery-day positions P."""
+        """(hourly lags n x 96, slot lags n x 96 x 4, dummies n x 8) for delivery-day positions P; with weather, the
+        first also holds its 8 three-hour means per variable and the second its slot values."""
         common = np.hstack([self.hourly[P - lag] for lag in LAGS])
         own = np.stack([self.m[P - lag] for lag in LAGS], axis=2)
         dummies = np.column_stack([np.eye(7)[self.weekday[P]], self.holiday[P]])
+        if self.wx is not None:
+            wx = self.wx[P]
+            common = np.hstack([common, wx.reshape(len(P), 8, 12, len(VARS)).mean(axis=2).reshape(len(P), -1)])
+            own = np.concatenate([own, wx], axis=2)
         return common, own, dummies
 
 
@@ -189,8 +212,9 @@ def anchors(days: list[date], qra_window: int = QRA_WINDOW) -> tuple[list[date],
 
 
 def run_zone(zone: str, prices: pd.DataFrame, holidays: set[date], days: list[date],
-             windows=WINDOWS, qra_window: int = QRA_WINDOW) -> tuple[pd.DataFrame, pd.DataFrame, list]:
-    """A1 forecasts for one zone.
+             windows=WINDOWS, qra_window: int = QRA_WINDOW,
+             weather: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame, list]:
+    """A1 forecasts for one zone (A1_WX if `weather` is given).
 
     Returns (forecast rows, LEAR point forecasts, skipped (zone, day) list, LEAR fits that used the fallback)."""
     try:
@@ -198,7 +222,7 @@ def run_zone(zone: str, prices: pd.DataFrame, holidays: set[date], days: list[da
         threadpool_limits(1)  # one core per zone process
     except ImportError:
         pass
-    z = ZoneData(prices, holidays)
+    z = ZoneData(prices, holidays, weather)
     lear_anchors, qra_anchors = anchors(days, qra_window)
     points = {w: np.full(z.m.shape, np.nan) for w in windows}
     used: dict[int, pd.Timestamp] = {}  # day position -> latest available_ts behind its LEAR forecasts
@@ -220,8 +244,10 @@ def run_zone(zone: str, prices: pd.DataFrame, holidays: set[date], days: list[da
             fallbacks += lear["fallbacks"]
             points[w][targets] = predict_lear(z, lear, targets)
             latest.append(z.avail[T].max())
+            if z.wx is not None:
+                latest.append(z.wx_avail[T].max())
         for p in targets:
-            used[p] = max([*latest, *(z.avail[p - lag] for lag in LAGS)])
+            used[p] = max([*latest, *(z.avail[p - lag] for lag in LAGS), *([] if z.wx is None else [z.wx_avail[p]])])
 
     rows, skipped = [], []
     wanted = set(days)
@@ -255,7 +281,7 @@ def run_zone(zone: str, prices: pd.DataFrame, holidays: set[date], days: list[da
             q = np.sort(q, axis=0)
             idx = target_index(d)
             r = pd.DataFrame(q[:, slots(idx)].T, columns=QCOLS)
-            r.insert(0, "model", "A1")
+            r.insert(0, "model", "A1" if z.wx is None else "A1_WX")
             r.insert(1, "zone", zone)
             r.insert(2, "delivery_date", d)
             r.insert(3, "event_ts", idx)
@@ -281,13 +307,17 @@ def _zone_job(args):
 
 
 def run(prices: pd.DataFrame, days: list[date], windows=WINDOWS, qra_window: int = QRA_WINDOW,
-        workers: int | None = None) -> tuple[pd.DataFrame, pd.DataFrame, list]:
-    """A1 for every zone (one process per zone). Returns (forecasts, LEAR points, skipped, fallbacks per zone)."""
+        workers: int | None = None, weather: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame, list]:
+    """A1 for every zone (one process per zone). Returns (forecasts, LEAR points, skipped, fallbacks per zone).
+    weather: DA-stage panel rows (features.load(with_weather=True)) for A1_WX."""
     scoring.assert_test_locked(days)
     zones = sorted(prices["zone"].unique())
     cal = calendars.build(min(prices["delivery_date"]), max(days))
     hol = {z: set(cal.loc[(cal["zone"] == z) & cal["is_holiday"], "delivery_date"]) for z in zones}
-    jobs = [(z, prices[prices["zone"] == z], hol[z], days, windows, qra_window) for z in zones]
+    if weather is not None:
+        features.check_leakage(weather)
+    jobs = [(z, prices[prices["zone"] == z], hol[z], days, windows, qra_window,
+             None if weather is None else weather[weather["zone"] == z]) for z in zones]
     workers = workers or min(len(zones), os.cpu_count() or 1)
     if workers == 1:
         results = [_zone_job(j) for j in jobs]
@@ -317,23 +347,32 @@ def checks(fc: pd.DataFrame, days: list[date], zones: int) -> list[str]:
 
 
 def main() -> None:
+    p = argparse.ArgumentParser(description="A1 LEAR-QRA on validation")
+    p.add_argument("--weather", action="store_true", help="add the zone weather (model A1_WX)")
+    with_weather = p.parse_args().weather
+    name, stem = ("A1_WX", "a1_weather") if with_weather else ("A1", "a1")
     log = setup_logging("a1")
     days = scoring.days_between(*scoring.VALIDATION)
     prices = pd.read_parquet(DATA / "entsoe" / "da_price.parquet",
                              columns=["zone", "delivery_date", "event_ts", "resolution_min", "price_eur_mwh",
                                       "available_ts"])
     prices = prices[prices["delivery_date"] <= days[-1]]  # nothing after the window is needed (or allowed)
-    fc, points, skipped, fallbacks = run(prices, days)
-    write_parquet(fc, OUT / "a1_validation.parquet")
-    write_parquet(points, OUT / "a1_lear_points.parquet")
+    wx = features.load(("train", "validation"), "DA", with_weather=True) if with_weather else None
+    fc, points, skipped, fallbacks = run(prices, days, weather=wx)
+    write_parquet(fc, OUT / f"{stem}_validation.parquet")
+    write_parquet(points, OUT / f"{stem}_lear_points.parquet")
     problems = checks(fc, days, prices["zone"].nunique())
 
     base = pd.read_parquet(OUT / "a0_validation.parquet")
     base = base[base["model"].isin(a0.REFERENCES)]
+    refs = list(a0.REFERENCES)
+    if with_weather:
+        base = pd.concat([base, pd.read_parquet(OUT / "a1_validation.parquet")], ignore_index=True)
+        refs.append("A1")
     actual = prices[prices["delivery_date"].isin(days)]
-    res = scoring.evaluate(pd.concat([base, fc], ignore_index=True), actual, days, references=a0.REFERENCES)
-    for name in ("summary", "tests", "daily", "dropped"):
-        write_parquet(res[name], DATA / "scores" / f"a1_validation_{name}.parquet")
+    res = scoring.evaluate(pd.concat([base, fc], ignore_index=True), actual, days, references=refs)
+    for part in ("summary", "tests", "daily", "dropped"):
+        write_parquet(res[part], DATA / "scores" / f"{stem}_validation_{part}.parquet")
 
     # point accuracy of the two LEARs against the actual slot prices (diagnostic)
     m = pd.concat([slot_frame(g).assign(zone=zn) for zn, g in actual.groupby("zone")], ignore_index=True)
@@ -341,16 +380,21 @@ def main() -> None:
     mae = pt.groupby("zone").apply(lambda g: pd.Series({f"mae_{c}": (g[c] - g["y"]).abs().mean()
                                                          for c in pt.columns if c.startswith("lear_")}))
     pd.set_option("display.width", 250)
-    log.info("REPORT A1 LEAR-QRA validation %s .. %s: %d rows, %d zone-days, skipped %d %s",
-             days[0], days[-1], len(fc), fc.groupby(["zone", "delivery_date"]).ngroups, len(skipped), skipped[:5])
+    log.info("REPORT %s LEAR-QRA validation %s .. %s: %d rows, %d zone-days, skipped %d %s",
+             name, days[0], days[-1], len(fc), fc.groupby(["zone", "delivery_date"]).ngroups, len(skipped), skipped[:5])
     log.info("REPORT forecast contract: %s", "all checks ok" if not problems else "; ".join(problems))
     log.info("REPORT LEAR fits on the coordinate-descent fallback (of 96 slots x %d windows x refits): %s",
              len(WINDOWS), fallbacks)
     log.info("REPORT LEAR point MAE by window (EUR/MWh, slot prices):\n%s", mae.round(2).to_string())
     log.info("REPORT CRPS, skill vs A0 / A0_EPF, coverage:\n%s", res["summary"].round(3).to_string(index=False))
     log.info("REPORT DM / GW vs each floor:\n%s",
-             res["tests"][res["tests"]["model"] == "A1"].round(4).to_string(index=False))
+             res["tests"][res["tests"]["model"] == name].round(4).to_string(index=False))
     log.info("REPORT CRPS by month:\n%s", res["monthly"].round(2).to_string())
+    if with_weather:
+        effect = scoring.compare(res["daily"], "A1_WX", "A1")
+        write_parquet(effect, DATA / "scores" / f"{stem}_validation_effect.parquet")
+        log.info("REPORT does weather help (A1_WX vs A1, one-sided DM, Holm over zones):\n%s",
+                 effect.round(4).to_string(index=False))
     if problems:
         raise SystemExit("forecast contract failed: " + "; ".join(problems))
 

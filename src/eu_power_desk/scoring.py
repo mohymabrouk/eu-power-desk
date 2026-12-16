@@ -164,6 +164,34 @@ def mde(loss_a, loss_b, lag: int | None = None, alpha: float = 0.05, power: floa
     return float(z * np.sqrt(nw_variance(d, lag) / T))
 
 
+def holm(p) -> np.ndarray:
+    """Holm step-down adjusted p-values (family-wise error): reject where the adjusted p is <= alpha."""
+    p = np.asarray(p, dtype=float)
+    order = np.argsort(p)
+    steps = np.maximum.accumulate((len(p) - np.arange(len(p))) * p[order])
+    out = np.empty(len(p))
+    out[order] = np.minimum(steps, 1.0)
+    return out
+
+
+def compare(daily: pd.DataFrame, model: str, ref: str) -> pd.DataFrame:
+    """Does `model` beat `ref`? One row per zone (one-sided DM, Holm over the zones) plus POOLED, the single DM test on
+    the cross-zone mean daily loss (days every zone has). `daily` = evaluate()'s common-days losses."""
+    loss = daily.pivot_table(index=["zone", "delivery_date"], columns="model", values="loss")[[ref, model]]
+    wide = loss.unstack("zone").dropna()
+    groups = [(z, g[ref].to_numpy(), g[model].to_numpy()) for z, g in loss.groupby(level="zone")]
+    groups.append(("POOLED", wide[ref].mean(axis=1).to_numpy(), wide[model].mean(axis=1).to_numpy()))
+    rows = []
+    for zone, a, b in groups:
+        dm, m = dm_test(a, b), mde(a, b)
+        rows.append({"zone": zone, "model": model, "vs": ref, "T": dm["T"], "crps_ref": a.mean(), "crps": b.mean(),
+                     "skill": 1 - b.sum() / a.sum(), "dm_stat": dm["stat"], "p_better": dm["p_b_better"],
+                     "mde_pct_of_ref": m / a.mean()})
+    out = pd.DataFrame(rows)
+    out["p_holm"] = np.r_[holm(out["p_better"].to_numpy()[:-1]), np.nan]
+    return out
+
+
 def block_bootstrap_ci(hits, n, block: int = 7, reps: int = 10_000, level: float = 0.95, seed: int = 0):
     """CI for a coverage rate sum(hits)/sum(n) from a moving-block bootstrap over days.
 
