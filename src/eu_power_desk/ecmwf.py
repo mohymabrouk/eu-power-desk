@@ -24,14 +24,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from urllib.parse import quote
 
 import eccodes
 import numpy as np
 import pandas as pd
 
-from .common import DATA, DECISIONS, UTC, Fetcher, berlin_ts, free_gb, now_utc, setup_logging, write_parquet
+from .common import DATA, UTC, Fetcher, free_gb, now_utc, setup_logging, stage_runs, write_parquet
 
 BUCKET = "ecmwf-open-data"
 GCS = f"https://storage.googleapis.com/{BUCKET}"
@@ -43,15 +43,6 @@ FIRST_DAY = date(2024, 3, 7)  # first delivery day with 100u/100v/ssrd in both r
 # Far apart on purpose: start of history, mid-2025 summer, after the 2026-10-20 packing change.
 TEST_DAYS = [date(2024, 3, 7), date(2025, 7, 15), date(2026, 11, 15)]
 MIN_FREE_GB = 10.0  # the backfill stops before a run if less disk space than this is free
-
-
-def stage_runs(delivery: date):
-    """(stage, run_date, cycle, steps, decision_ts) for the two bids on `delivery`."""
-    d1 = delivery - timedelta(days=1)
-    return [
-        ("FCR", delivery - timedelta(days=2), 12, list(range(33, 61, 3)), berlin_ts(d1, *DECISIONS["FCR"])),
-        ("DA", d1, 0, list(range(21, 49, 3)), berlin_ts(d1, *DECISIONS["DA"])),
-    ]
 
 
 def object_path(run_date: date, cycle: int, step: int, ext: str) -> str:

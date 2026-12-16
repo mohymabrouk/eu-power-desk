@@ -62,6 +62,16 @@ def berlin_ts(d: date, hour: int, minute: int = 0) -> datetime:
     return local.astimezone(UTC)
 
 
+def stage_runs(delivery: date):
+    """(stage, run_date, cycle, steps, decision_ts) of the ECMWF run each bid on `delivery` uses (3-hourly steps):
+    FCR stage = 12z run of D-2, steps 33..60; DA stage = 00z run of D-1, steps 21..48. Used by ecmwf and weather."""
+    d1 = delivery - timedelta(days=1)
+    return [
+        ("FCR", delivery - timedelta(days=2), 12, list(range(33, 61, 3)), berlin_ts(d1, *DECISIONS["FCR"])),
+        ("DA", d1, 0, list(range(21, 49, 3)), berlin_ts(d1, *DECISIONS["DA"])),
+    ]
+
+
 def setup_logging(name: str) -> logging.Logger:
     # httpx logs every request URL at INFO, and a Telegram URL holds the bot token: keep those lines off
     # even if a library configures the root logger.

@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from eu_power_desk import features, scoring
+from eu_power_desk import features, scoring, weather
 from eu_power_desk.common import BERLIN, berlin_ts
 
 ORIGIN = date(2024, 1, 1)
@@ -173,3 +173,82 @@ def test_load_refuses_the_test_window(tmp_path, request):
         features.load(("validation", "test"), "DA", path)
     request.getfixturevalue("unlocked_test_window")
     assert set(features.load(("test",), "DA", path)["delivery_date"]) == {date(2026, 3, 2)}
+
+
+# ---------------------------------------------------------------- weather group (opt-in)
+
+WX_DAYS = [date(2025, 11, 4), date(2025, 11, 5), date(2025, 11, 6), date(2025, 11, 7)]  # CET: FCR 06:30, DA 10:30 UTC
+
+
+def make_wx(runs, zone="DE-LU"):
+    """Rows like weather.py's zone_features: runs = {(delivery day, run stage): (available_ts UTC, value)}."""
+    frames = []
+    for (d, stage), (avail, v) in runs.items():
+        frames.append(pd.DataFrame({"stage": stage, "zone": zone, "delivery_date": d,
+                                    "event_ts": features.target_index(d), "available_ts": pd.Timestamp(avail, tz="UTC"),
+                                    **{f: np.float32(v) for f in weather.FEATURES}}))
+    return pd.concat(frames, ignore_index=True)
+
+
+def weather_base(days=WX_DAYS):
+    return features.build(make_prices(date(2025, 10, 20), days[-1]), make_load(date(2025, 10, 20), days[-1]), days)
+
+
+@pytest.fixture(scope="module")
+def weather_panel():
+    d1, d2, d3, _ = WX_DAYS  # the 4th day has no run at all
+    runs = {
+        (d1, "FCR"): ("2025-11-02 19:34", 1.0), (d1, "DA"): ("2025-11-03 07:34", 2.0),  # both on time
+        (d2, "FCR"): ("2025-11-03 19:34", 3.0), (d2, "DA"): ("2025-11-04 10:31", 1e9),  # 00z late for DA
+        (d3, "FCR"): ("2025-11-05 06:31", 1e9), (d3, "DA"): ("2025-11-05 07:34", 6.0),  # 12z late for FCR
+    }
+    return features.add_weather(weather_base(), make_wx(runs))
+
+
+def rows(p, stage, d):
+    return p[(p["stage"] == stage) & (p["delivery_date"] == d)]
+
+
+def test_weather_uses_the_newest_run_public_before_each_decision(weather_panel):
+    p = weather_panel
+    d1, d2, d3, d4 = WX_DAYS
+    assert len(p) == 4 * 96 * 2
+    for stage, d, value, run in [("FCR", d1, 1, "FCR"), ("DA", d1, 2, "DA"), ("FCR", d2, 3, "FCR"),
+                                 ("DA", d2, 3, "FCR"),  # 00z D-1 late: the 12z D-2 run, flagged by nwp_run
+                                 ("DA", d3, 6, "DA")]:
+        g = rows(p, stage, d)
+        assert (g[weather.FEATURES] == value).all().all() and (g["nwp_run"] == run).all(), (stage, d)
+        assert (~g["nwp_missing"]).all() and (g["avail_nwp"] < g["decision_ts"]).all()
+    for stage, d in [("FCR", d3), ("FCR", d4), ("DA", d4)]:  # late or missing: NaN with a flag, never a leak
+        g = rows(p, stage, d)
+        assert g[weather.FEATURES].isna().all().all() and g["nwp_missing"].all() and g["avail_nwp"].isna().all()
+    assert not (p[weather.FEATURES] == 1e9).any().any()  # values of late runs never get in
+
+
+def test_fcr_decision_never_uses_the_00z_run():
+    d = WX_DAYS[0]
+    # Even published before the FCR decision (06:30 UTC), the 00z D-1 run is not an FCR-stage input (spec section 4).
+    p = features.add_weather(weather_base([d]), make_wx({(d, "DA"): ("2025-11-03 05:00", 2.0)}))
+    assert rows(p, "FCR", d)["nwp_missing"].all() and (rows(p, "DA", d)["nwp_run"] == "DA").all()
+
+
+def test_weather_canary_and_orphan_fail(weather_panel):
+    i = weather_panel.index[~weather_panel["nwp_missing"]][0]
+    leak = weather_panel.copy()
+    leak.loc[i, "avail_nwp"] = leak.loc[i, "decision_ts"] + pd.Timedelta(minutes=1)
+    with pytest.raises(features.LeakageError, match="avail_nwp"):
+        features.check_leakage(leak)
+    orphan = weather_panel.copy()
+    orphan.loc[i, "avail_nwp"] = pd.NaT
+    with pytest.raises(features.LeakageError, match="avail_nwp features without a recorded availability"):
+        features.check_leakage(orphan)
+
+
+def test_weather_is_opt_in(weather_panel, tmp_path, monkeypatch):
+    assert not set(weather.FEATURES) & set(features.FEATURES)  # model inputs (A2) unchanged
+    assert "avail_nwp" not in weather_base(WX_DAYS[:1]).columns
+    path = tmp_path / "panel_weather.parquet"
+    weather_panel.to_parquet(path)
+    monkeypatch.setattr(features, "PANEL_WEATHER", path)
+    got = features.load(("validation",), "FCR", with_weather=True)
+    assert set(weather.FEATURES) <= set(got.columns) and len(got) == 4 * 96 and (got["stage"] == "FCR").all()

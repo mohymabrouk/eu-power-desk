@@ -8,7 +8,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
-from eu_power_desk import a0, a1, entsoe, features, scoring
+from eu_power_desk import a0, a1, entsoe, features, scoring, weather
 from eu_power_desk.calendars import day_hours
 from eu_power_desk.common import DATA, berlin_ts
 
@@ -391,3 +391,63 @@ def test_live_decision_log_matches_files_and_tokens():
         tokens = stamp.verify_tokens(path)  # raises if any token does not verify
         assert sorted(tokens) == sorted(str(r["tsa_ok"]).split("+"))
         assert bool(r["on_time"]) == (min(tokens.values()) < pd.Timestamp(r["deadline"]))
+
+
+# ---------------------------------------------------------------- weather features
+
+def test_weather_table_contract():
+    """One run per stage and day (12z of D-2, 00z of D-1), DST-correct quarter-hours, plausible values, train-only PCA."""
+    t = table("weather", "zone_features.parquet")
+    n = t.groupby(["stage", "zone", "delivery_date"]).size()
+    assert (n.to_numpy() == n.index.get_level_values("delivery_date").map(lambda d: day_hours(d) * 4)).all()
+    assert not t.duplicated(["stage", "zone", "event_ts"]).any() and t["zone"].nunique() == 10
+    lead = {"FCR": (2, 12), "DA": (1, 0)}
+    for r in t.drop_duplicates(["stage", "delivery_date"]).itertuples():
+        assert (r.run_date, r.cycle) == (r.delivery_date - timedelta(days=lead[r.stage][0]), lead[r.stage][1])
+        assert r.issue_ts == pd.Timestamp(f"{r.run_date} {r.cycle:02d}:00", tz="UTC")
+    assert (t["available_ts"] > t["issue_ts"] + pd.Timedelta(hours=6)).all()
+    for v, (lo, hi) in weather.RANGES.items():
+        assert t[v].between(lo, hi).all(), v
+    assert t[weather.FEATURES].notna().all().all()
+    pca = table("weather", "pca.parquet")
+    assert pca["pca_id"].nunique() == 1 and (pca["fit_last"] < scoring.VALIDATION[0]).all()
+    assert pca["fit_available_max"].max() < decision_by_hand(scoring.VALIDATION[0], "FCR")
+
+
+def test_weather_matches_independent_computation():
+    """Zone values of 6 random run-zones recomputed from the raw grid without weather.py."""
+    t, mask = table("weather", "zone_features.parquet"), table("zones", "grid_mask.parquet")
+    for k in t.drop_duplicates(["run_date", "cycle", "zone"]).sample(6, random_state=3).itertuples():
+        g = table("nwp_grid", f"run_date={k.run_date:%Y%m%d}", f"cycle={k.cycle:02d}z", "grid.parquet")
+        w = g.merge(mask[mask["zone"] == k.zone], on=["lat", "lon"]).pivot_table(
+            index=["valid_ts", "lat", "lon"], columns="param", values="value").reset_index()
+        wt, ws = np.cos(np.radians(w["lat"].astype(float))), np.hypot(w["100u"], w["100v"])
+        s = pd.DataFrame({"valid_ts": w["valid_ts"], "wt": wt, "ws": ws * wt, "cube": ws ** 3 * wt,
+                          "t2m": (w["2t"] - 273.15) * wt, "ssrd": w["ssrd"] * wt}).groupby("valid_ts").sum()
+        s = s[["ws", "cube", "t2m", "ssrd"]].div(s["wt"], axis=0)
+        got = t[(t["run_date"] == k.run_date) & (t["cycle"] == k.cycle) & (t["zone"] == k.zone)].set_index("event_ts")
+        x = (got.index + pd.Timedelta(minutes=7.5) - s.index[0]).total_seconds()
+        xs = (s.index - s.index[0]).total_seconds()
+        for col, src in (("ws100", "ws"), ("ws100_cube", "cube"), ("t2m", "t2m")):
+            assert np.allclose(got[col], np.interp(x, xs, s[src]), rtol=1e-4, atol=1e-3), (k.zone, k.run_date, col)
+        flux = (s["ssrd"].diff() / 10800).clip(lower=0)
+        q = got["ssrd_flux"].astype(float)
+        by = q.groupby(q.index.floor("3h")).agg(["mean", "size"])
+        by = by[by["size"] == 12]
+        assert np.allclose(by["mean"], flux.reindex(by.index + pd.Timedelta(hours=3)), atol=0.05), (k.zone, "ssrd")
+
+
+def test_weather_panel_contract():
+    """The FCR decision never sees the 00z run; a day without a run on time has no weather at all; no row is lost."""
+    if not features.PANEL_WEATHER.exists():
+        pytest.skip("no local data: panel_weather.parquet")
+    pw = pd.read_parquet(features.PANEL_WEATHER, columns=[
+        "zone", "stage", "split", "delivery_date", "event_ts", "decision_ts", "avail_prices", "avail_load",
+        "avail_nwp", "nwp_run", "nwp_missing", *weather.FEATURES])
+    features.check_leakage(pw)
+    assert (pw.loc[pw["stage"] == "FCR", "nwp_run"].dropna() == "FCR").all()
+    assert (pw["nwp_missing"] == pw["nwp_run"].isna()).all()
+    assert pw.loc[pw["nwp_missing"], weather.FEATURES].isna().all().all()
+    have = pw[~pw["nwp_missing"]]
+    assert have[weather.FEATURES].notna().all().all() and (have["avail_nwp"] < have["decision_ts"]).all()
+    assert len(pw) == len(pd.read_parquet(features.PANEL, columns=["zone"]))

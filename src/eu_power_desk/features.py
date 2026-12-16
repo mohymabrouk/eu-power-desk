@@ -15,12 +15,19 @@ Features
   res_flag (60 = target day priced hourly, its price repeated over 4 quarter-hours; 15 = native; known ahead).
 Label: y = price of the quarter-hour, public 13:00 D-1, after both decisions. Never a feature.
 
+Weather group (opt-in, WEATHER_GROUPS; only in panel_weather.parquet, so the models without weather keep their inputs):
+weather.FEATURES (zone means and train-only PCA scores on the quarter-hours, from weather.py) of one ECMWF run per row,
+the first in NWP_RUNS[stage] published before the decision: the FCR decision may use the FCR-stage run (12z D-2) only;
+the DA decision uses the DA-stage run (00z D-1), else the 12z D-2 run. nwp_run = the stage of the run used,
+avail_nwp = its available_ts; no run on time -> NaN features and nwp_missing = True.
+
 Leakage control: every input is selected with available_ts < decision_ts; each feature group keeps the latest
 available_ts it used (avail_* columns, see GROUPS); check_leakage() raises LeakageError if any of them is not
 before decision_ts, or if a feature has a value without provenance. build() always runs it, load() too.
 load() refuses test-window rows until the pre-registration stamp is in a Bitcoin block.
 
 Run: uv run python -m eu_power_desk.features   -> data/features/panel_noweather.parquet (delivery days from 2024-03-07)
+     and, if data/weather/zone_features.parquet exists, data/features/panel_weather.parquet (the same + weather)
 """
 
 from __future__ import annotations
@@ -30,19 +37,22 @@ from datetime import date, timedelta
 import numpy as np
 import pandas as pd
 
-from . import calendars, scoring
+from . import calendars, scoring, weather
 from .common import BERLIN, DATA, DECISIONS, berlin_ts, setup_logging, write_parquet
 from .entsoe import SDAC_15MIN
 
 FIRST_DAY = date(2024, 3, 7)  # first train day of the covariate models (research spec, section 3)
 PRICE_LAGS = (1, 2, 3, 7)
 PANEL = DATA / "features" / "panel_noweather.parquet"
+PANEL_WEATHER = DATA / "features" / "panel_weather.parquet"
 GROUPS = {  # provenance column -> the features it covers
     "avail_prices": [f"p_d{k}" for k in PRICE_LAGS] + ["p_d1_min", "p_d1_max", "p_d1_mean"],
     "avail_load": ["load_fc"],
 }
 CALENDAR = ["slot", "weekday", "is_holiday", "is_dst_change", "res_flag"]
 FEATURES = [f for cols in GROUPS.values() for f in cols] + CALENDAR
+WEATHER_GROUPS = {"avail_nwp": weather.FEATURES}  # opt-in: not in FEATURES
+NWP_RUNS = {"FCR": ("FCR",), "DA": ("DA", "FCR")}  # decision stage -> ECMWF runs (by stage) it may use, first preferred
 
 
 class LeakageError(RuntimeError):
@@ -129,6 +139,33 @@ def load_features(load: pd.DataFrame, grid: pd.DataFrame, stage: str) -> pd.Data
     })
 
 
+def weather_features(grid: pd.DataFrame, wx: pd.DataFrame, stage: str) -> pd.DataFrame:
+    """Weather group per grid row (aligned to grid, one decision stage): values of the first run in NWP_RUNS[stage]
+    whose available_ts is before the row's decision; none -> NaN features, avail_nwp NaT, nwp_missing True."""
+    keys = grid[["zone", "event_ts", "decision_ts"]].reset_index(drop=True)
+    vals = np.full((len(keys), len(weather.FEATURES)), np.nan)
+    avail = pd.Series(pd.NaT, index=keys.index, dtype=wx["available_ts"].dtype)
+    run = np.full(len(keys), None, dtype=object)
+    for r in NWP_RUNS[stage]:
+        j = keys.merge(wx[wx["stage"] == r], on=["zone", "event_ts"], how="left", validate="many_to_one")
+        take = (j["available_ts"] < j["decision_ts"]).to_numpy() & pd.isna(run)  # missing runs compare False
+        vals[take] = j.loc[take, weather.FEATURES].to_numpy(float)
+        avail[take] = j.loc[take, "available_ts"]
+        run[take] = r
+    out = pd.DataFrame(vals, columns=weather.FEATURES).astype(np.float32)
+    return out.assign(avail_nwp=avail, nwp_run=run, nwp_missing=pd.isna(run))
+
+
+def add_weather(panel: pd.DataFrame, wx: pd.DataFrame) -> pd.DataFrame:
+    """The panel plus the weather group (weather.FEATURES, avail_nwp, nwp_run, nwp_missing). Runs check_leakage."""
+    wx = wx.assign(event_ts=wx["event_ts"].astype(panel["event_ts"].dtype))
+    parts = [weather_features(rows, wx, stage).set_axis(rows.index)
+             for stage, rows in panel.groupby("stage", sort=False)]
+    out = pd.concat([panel, pd.concat(parts).reindex(panel.index)], axis=1)
+    check_leakage(out)
+    return out
+
+
 # ---------------------------------------------------------------- panel
 
 def build(prices: pd.DataFrame, load: pd.DataFrame, days: list[date], stages=tuple(DECISIONS)) -> pd.DataFrame:
@@ -177,17 +214,19 @@ def check_leakage(panel: pd.DataFrame) -> None:
             raise LeakageError(f"{col}: {int(bad.sum())} rows use inputs published at or after the decision "
                                f"(first: {first['zone']} {first['stage']} {first['delivery_date']}, input "
                                f"{first[col]} vs decision {first['decision_ts']})")
-    for col, feats in GROUPS.items():
+    for col, feats in {**GROUPS, **WEATHER_GROUPS}.items():
         if col in panel.columns:
             orphan = panel[[f for f in feats if f in panel.columns]].notna().any(axis=1) & panel[col].isna()
             if orphan.any():
                 raise LeakageError(f"{int(orphan.sum())} rows have {col} features without a recorded availability")
 
 
-def load(splits=("train", "validation"), stage: str = "DA", path=PANEL) -> pd.DataFrame:
-    """Read the panel for some splits and one stage. Test rows only after the pre-registration stamp."""
+def load(splits=("train", "validation"), stage: str = "DA", path=None, with_weather: bool = False) -> pd.DataFrame:
+    """Read the panel for some splits and one stage. Test rows only after the pre-registration stamp.
+    with_weather=True reads panel_weather.parquet: the same rows plus the weather group."""
     if "test" in splits:
         scoring.assert_test_locked([scoring.TEST[0]])
+    path = path or (PANEL_WEATHER if with_weather else PANEL)
     df = pd.read_parquet(path, filters=[("stage", "==", stage), ("split", "in", list(splits))])
     check_leakage(df)
     return df
@@ -217,6 +256,21 @@ def main() -> None:
     log.info("REPORT share missing by split and stage:\n%s", (100 * missing).round(2).to_string())
     gaps = panel[panel["y"].isna()].groupby("zone")["delivery_date"].unique()
     log.info("REPORT days without a label (no price): %s", {z: [str(d) for d in v] for z, v in gaps.items()})
+
+    if not weather.TABLE.exists():
+        log.info("REPORT no weather table (%s): panel_weather.parquet not built", weather.TABLE.name)
+        return
+    wx = pd.read_parquet(weather.TABLE, columns=["stage", "zone", "event_ts", "available_ts", *weather.FEATURES])
+    pw = add_weather(panel, wx)
+    write_parquet(pw, PANEL_WEATHER)
+    log.info("REPORT panel_weather: %d rows, leakage check (TS1) with avail_nwp: ok", len(pw))
+    runs = pw.groupby(["split", "stage"])["nwp_run"].value_counts(dropna=False).unstack().fillna(0).astype(int)
+    log.info("REPORT rows by the run used (DA = 00z D-1, FCR = 12z D-2, nan = none on time -> NaN):\n%s",
+             runs.to_string())
+    for stage in DECISIONS:
+        no = pw[(pw["stage"] == stage) & pw["nwp_missing"]].groupby("delivery_date")["zone"].nunique()
+        log.info("REPORT %s stage: delivery days without weather: %d %s", stage, len(no),
+                 weather.day_ranges(no.index)[:20])
 
 
 if __name__ == "__main__":
