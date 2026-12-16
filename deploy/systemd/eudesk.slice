@@ -1,0 +1,7 @@
+# CPU share of all live jobs: ten times that of login sessions (user.slice), where long model runs are started.
+# `nice` does not do it: the kernel shares the CPU between slices first. No dash in the name: it must be a top-level slice.
+[Unit]
+Description=eu_power_desk live jobs
+
+[Slice]
+CPUWeight=1000

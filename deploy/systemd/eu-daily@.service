@@ -9,6 +9,7 @@ OnFailure=eu-alert@%N.service
 
 [Service]
 Type=oneshot
+Slice=eudesk.slice
 User=ubuntu
 WorkingDirectory=/home/ubuntu/eu_power_desk
 # Chronos-2 weights come from the local cache (pinned revision): no Hugging Face call at forecast time.

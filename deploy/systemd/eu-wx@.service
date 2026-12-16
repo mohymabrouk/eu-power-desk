@@ -9,6 +9,7 @@ OnFailure=eu-alert@%N.service
 
 [Service]
 Type=oneshot
+Slice=eudesk.slice
 User=ubuntu
 WorkingDirectory=/home/ubuntu/eu_power_desk
 # LightGBM and BLAS threads per process (fits run 5 single-threaded processes); the other jobs keep their cores.

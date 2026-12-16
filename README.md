@@ -38,7 +38,7 @@ Live jobs on the server (Linux, one machine only: the decision log is append-onl
 `deploy/systemd/` run them at Berlin times (DST handled) and serialise them with a lock file:
 
 ```bash
-sudo cp deploy/systemd/eu-* /etc/systemd/system/ && sudo systemctl daemon-reload
+sudo cp deploy/systemd/eu* /etc/systemd/system/ && sudo systemctl daemon-reload
 sudo systemctl enable --now eu-fcr.timer eu-load.timer eu-forecast.timer eu-prices.timer eu-score.timer \
     eu-heartbeat-check.timer
 systemctl list-timers 'eu-*'                            # next runs
