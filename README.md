@@ -7,14 +7,14 @@ Research project: point-in-time EU power data, day-ahead price forecasts and bat
 ```powershell
 uv sync                                   # create .venv from uv.lock
 copy .env.example .env                    # then fill in the keys
-uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf, calendars, zones, weather, features, a0, a1, a2, a3, recal, battery, stochastic
+uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf, calendars, zones, weather, features, a0, a1, a2, a3, a4, recal, battery, stochastic, website
 uv run pytest                             # logic tests; data contracts run only where data/ exists
 ```
 
 Model arms (validation window only until the pre-registration is stamped): `a0` seasonal naives, `a1` LEAR-QRA,
 `a2` LightGBM quantiles, `a3` Chronos-2 zero-shot on CPU (downloads the pinned `amazon/chronos-2` weights, ~0.5 GB,
-once). torch comes from PyTorch's CPU-only index. `--weather` adds ECMWF zone weather to `a1` and `a2`; `recal` corrects
-bands that are too narrow or too wide from each model's own past errors.
+once), `a4` Chronos-3 small on exactly the same inputs (~0.3 GB). torch comes from PyTorch's CPU-only index. `--weather`
+adds ECMWF zone weather to `a1`, `a2` and `a3` (`a4` always runs with and without it); `recal` corrects bands that are too narrow or too wide from each model's own past errors.
 
 `battery` runs a 10 MW / 20 MWh DE-LU battery over the validation days: FCR offer first, then the day-ahead schedule
 (MILP, HiGHS through scipy), on each model's median and with perfect foresight as the upper bound. `settle` checks
@@ -25,6 +25,9 @@ past errors gives 50 weighted day-ahead paths, a first program sets the FCR offe
 day-ahead bid curves at 11:30. It runs next to the deterministic arms on the same forecasts, with two variants:
 independent quarter-hours, and no FCR. Orders the battery cannot deliver at the realised prices are curtailed at an
 imbalance cost. Finished days are kept, so a rerun only solves what is missing.
+
+`website` builds a self-contained results page (`data/site/index.html`) from the aggregated score tables; it holds no prices
+or FCR results.
 
 Stamping and live jobs (needs `openssl`; Git for Windows ships one):
 
