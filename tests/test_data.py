@@ -168,13 +168,16 @@ def test_a0_reported_crps_recomputed_by_hand():
 # ---------------------------------------------------------------- forecast tables of every arm (validation, warm-up)
 
 # Table -> the models it holds: a0 has both floors plus the NAIVE_D1 check, a3 has Chronos-2 with and without
-# calendar covariates. A model name lives in one validation table only (the arms concatenate the tables for scoring).
+# calendar covariates, a3_weather with the zone weather (WXT: and the calendar), a4 Chronos-3 small on A3's inputs.
+# A model name lives in one validation table only (the arms concatenate the tables for scoring).
 # *_warmup: the same models on scoring.WARMUP. Models *_FCR are issued at the FCR decision, all others at the DA one.
 FORECASTS = {
     "a0_validation": {"A0", "A0_EPF", "NAIVE_D1"},
     "a1_validation": {"A1"},
     "a2_validation": {"A2"},
     "a3_validation": {"A3", "A3_NOCOV"},
+    "a3_weather_validation": {"A3_WX", "A3_WXT"},
+    "a4_validation": {"A4_NOCOV", "A4_WX"},
     "a1_weather_validation": {"A1_WX"},
     "a2_weather_validation": {"A2_WX"},
     "a2_weather_fcr_validation": {"A2_WX_FCR"},
@@ -185,6 +188,8 @@ FORECASTS = {
     "a2_weather_warmup": {"A2_WX"},
     "a2_weather_fcr_warmup": {"A2_WX_FCR"},
     "a3_warmup": {"A3_NOCOV"},
+    "a3_weather_warmup": {"A3_WX"},
+    "a4_warmup": {"A4_WX"},
     "recal_warmup": {f"{m}_CAL" for m in recal.SOURCES},
 }
 QUANTILES = ["q01", *(f"q{k:02d}" for k in range(5, 100, 5)), "q99"]  # G21 written out again, not read from scoring

@@ -1,17 +1,21 @@
 """A3 Chronos-2 zero-shot: context and covariates, contract, no look-ahead (fake model); the real model only if
 its pinned weights are already in the local Hugging Face cache (never downloaded in tests)."""
 
+import argparse
+import inspect
 from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from eu_power_desk import a1, a3, scoring
+from eu_power_desk import a1, a3, features, scoring
 from eu_power_desk.features import decision_ts, target_index
 from eu_power_desk.scoring import G21, QCOLS
+from eu_power_desk.weather import VARS
 from test_a0 import make_prices
 from test_a1 import structured
+from test_weather_arms import NO_WX, panel_of, prices_from, wind
 
 CTX = 28 * 96
 DAYS = scoring.days_between(date(2025, 10, 22), date(2025, 10, 28))  # 25-h day 2025-10-26
@@ -93,6 +97,113 @@ def test_a3_refuses_the_test_window():
     with pytest.raises(RuntimeError, match="pre-registration"):
         a3.run(prices, [date(2026, 3, 2)], FakeChronos(), context=CTX)
 
+
+# ---------------------------------------------------------------- weather covariates (A3_WX, A3_WXT)
+
+class WindChronos(FakeChronos):
+    """FakeChronos moved by the covariates it is given: the future wind (0 where unknown) and the mean past wind."""
+
+    def predict(self, inputs, prediction_length, batch_size):
+        base = super().predict(inputs, prediction_length, batch_size)
+        return [b - 6 * np.nan_to_num(x["future_covariates"]["ws100"]) - np.nanmean(x["past_covariates"]["ws100"])
+                for b, x in zip(base, inputs)]
+
+
+@pytest.fixture(scope="module")
+def wx_data():
+    w = wind()
+    prices = prices_from(w)
+    return w, prices, panel_of(prices, w)  # weather of each day = the run that fed that day's DA decision
+
+
+def wx_input(panel, prices, d, calendar=False):
+    wx = panel.set_index("event_ts")[[*VARS, "avail_nwp"]]
+    return a3.model_input(a3.series(prices), d, set(), CTX, calendar, wx)
+
+
+def test_weather_covariates_are_each_days_own_da_run(wx_data):
+    w, prices, panel = wx_data
+    d = date(2025, 10, 27)  # the day after the 25-h day
+    x, idx, used = wx_input(panel, prices, d)
+    past, future = x["past_covariates"], x["future_covariates"]
+    assert set(past) == set(future) == set(VARS)  # A3_WX: the 5 zone means, no calendar, no PCA score, no load
+    np.testing.assert_allclose(future["ws100"], w[d], rtol=1e-6)
+    grid = pd.date_range(end=idx[0] - a3.STEP, periods=CTX, freq=a3.STEP)
+    days = grid.tz_convert("Europe/Berlin").date
+    run_day = np.array([w[day] if day != NO_WX else np.nan for day in days])
+    np.testing.assert_allclose(past["ws100"], run_day, rtol=1e-6)  # D-k carries D-k's run, over the 25-h day too
+    assert used == panel.loc[panel["delivery_date"] == d, "avail_nwp"].iloc[0] > a3.model_input(
+        a3.series(prices), d, set(), CTX, False)[2]  # the weather run is the latest input, later than any price
+    both = wx_input(panel, prices, d, calendar=True)[0]
+    assert set(both["future_covariates"]) == {*VARS, "slot", "weekday", "holiday"}  # A3_WXT
+    np.testing.assert_array_equal(both["past_covariates"]["t2m"], past["t2m"])
+
+
+def test_context_day_without_a_run_stays_nan(wx_data):
+    w, prices, panel = wx_data
+    d = NO_WX + timedelta(days=5)
+    x, idx, _ = wx_input(panel, prices, d)
+    grid = pd.date_range(end=idx[0] - a3.STEP, periods=CTX, freq=a3.STEP)
+    gone = np.asarray(grid.isin(target_index(NO_WX)))
+    assert gone.sum() == 96
+    for v in VARS:
+        np.testing.assert_array_equal(np.isnan(x["past_covariates"][v]), gone)
+        assert np.isfinite(x["future_covariates"][v]).all()
+    assert np.isfinite(x["target"]).all()
+
+
+def test_day_without_its_own_run_is_still_forecast(wx_data):
+    w, prices, panel = wx_data
+    x, _, used = wx_input(panel, prices, NO_WX)
+    assert all(np.isnan(v).all() for v in x["future_covariates"].values())  # unknown, never filled
+    assert used < decision_ts(NO_WX)
+    fc, skipped = a3.run(prices, [NO_WX], WindChronos(), "A3_WX", False, CTX, weather=panel)
+    assert skipped == [] and len(fc) == 96 and set(fc["model"]) == {"A3_WX"} and a1.checks(fc, [NO_WX], 1) == []
+
+
+@pytest.mark.parametrize("calendar", [False, True])
+def test_future_weather_never_changes_a_forecast(wx_data, calendar):
+    w, prices, panel = wx_data
+    d = date(2025, 10, 24)
+    go = lambda p: a3.run(prices, DAYS, WindChronos(), "X", calendar, CTX, weather=p)[0]  # noqa: E731
+    pick = lambda f: f[f["delivery_date"] == d].reset_index(drop=True)  # noqa: E731
+    clean = go(panel)
+    assert a1.checks(clean, DAYS, zones=1) == []
+    run = panel.drop_duplicates("delivery_date").set_index("delivery_date")["avail_nwp"]
+    assert (clean["inputs_available_max"] >= clean["delivery_date"].map(run)).all()
+    later = panel_of(prices, {k: (v if k <= d else 99.0) for k, v in w.items()})
+    pd.testing.assert_frame_equal(pick(clean), pick(go(later)))
+    for changed in (d, d - timedelta(days=3)):  # positive controls: D's own run and a past one do matter
+        other = panel_of(prices, {k: (v if k != changed else 30.0) for k, v in w.items()})
+        assert not np.allclose(pick(clean)[QCOLS], pick(go(other))[QCOLS])
+
+
+def test_weather_arm_refuses_leaky_weather_and_the_fcr_stage(wx_data):
+    _, prices, panel = wx_data
+    leaky = panel.assign(avail_nwp=panel["decision_ts"].where(panel["avail_nwp"].notna(), panel["avail_nwp"]))
+    with pytest.raises(features.LeakageError):
+        a3.run(prices, DAYS, WindChronos(), "A3_WX", False, CTX, weather=leaky)
+    with pytest.raises(ValueError, match="stages"):
+        a3.run(prices, DAYS, WindChronos(), "A3_WX", False, CTX, weather=panel.assign(stage="FCR"))
+
+
+def test_chronos2_forecasts_each_input_on_its_own_by_default():
+    """A batch holds several delivery days: with cross_learning a later day's context leaks into an earlier one."""
+    from chronos import Chronos2Pipeline
+    assert inspect.signature(Chronos2Pipeline.predict).parameters["cross_learning"].default is False
+
+
+def test_arms_of_a_run():
+    parser, table = argparse.ArgumentParser(), ["A3_WX", "A3_WXT"]
+    pick = lambda models, warmup: a3.pick_arms(  # noqa: E731
+        parser, argparse.Namespace(models=models, warmup=warmup), table, ["A3_WX"])
+    assert pick(None, False) == table and pick(None, True) == ["A3_WX"] and pick(["A3_WXT"], True) == ["A3_WXT"]
+    for bad in ((["A3_WX"], False), (["A3"], True)):  # a validation table with an arm missing; an arm of another table
+        with pytest.raises(SystemExit):
+            pick(*bad)
+
+
+# ---------------------------------------------------------------- real weights (only if cached)
 
 def test_real_chronos2_forecasts_a_clean_periodic_series():
     # A wiring check, not a benchmark: on daily + weekly shape with noise sd 1, a correctly aligned forecast has a
