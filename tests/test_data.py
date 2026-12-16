@@ -8,7 +8,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
-from eu_power_desk import a0, a1, entsoe, features, scoring, weather
+from eu_power_desk import a0, a1, battery, entsoe, features, scoring, weather
 from eu_power_desk.calendars import day_hours
 from eu_power_desk.common import DATA, berlin_ts
 
@@ -451,3 +451,58 @@ def test_weather_panel_contract():
     have = pw[~pw["nwp_missing"]]
     assert have[weather.FEATURES].notna().all().all() and (have["avail_nwp"] < have["decision_ts"]).all()
     assert len(pw) == len(pd.read_parquet(features.PANEL, columns=["zone"]))
+
+
+# ---------------------------------------------------------------- battery backtest (validation, main configuration)
+
+BATTERY_ARMS = {"PF", "DA-PF", "FCR-MAX"} | {f"{p}{m}" for p in ("PTO-", "DA-PTO-")
+                                             for m in ("A0", "A0_EPF", "A1", "A2", "A3", "A3_NOCOV")}
+
+
+def test_battery_daily_contract():
+    """Every arm settled on every validation day (nothing from the test window); R1 identity, PF dominance (R2),
+    feasibility and no curtailment; FCR offers in whole MW within P / kappa; PTO inputs public before 07:30 D-1."""
+    daily = table("battery", "battery_validation_daily.parquet")
+    days = scoring.days_between(*scoring.VALIDATION)
+    assert set(daily["delivery_date"]) == set(days) and not daily["delivery_date"].between(*scoring.TEST).any()
+    assert set(daily["arm"]) == BATTERY_ARMS and len(daily) == len(BATTERY_ARMS) * len(days)
+    assert not daily.duplicated(["arm", "delivery_date"]).any() and (daily["status"] == "ok").all()
+    assert (daily["n_qh"] == daily["delivery_date"].map(lambda d: day_hours(d) * 4)).all()
+    assert daily["identity_err_eur"].max() <= 1e-6  # R1 (PF, DA-PF) and the ex-ante identity (PTO arms)
+    assert (daily["pf_excess_eur"] <= 1e-6).all()  # R2: PF dominates every arm on every day
+    assert (daily["violations"] == "").all() and (daily["curtailed_mwh"] == 0).all()
+    r = daily[[f"r_b{b}" for b in range(6)]].to_numpy()
+    assert ((r >= 0) & (r <= 8)).all()  # 10 MW / kappa 1.25
+    assert (r[daily["arm"].str.startswith("DA-").to_numpy()] == 0).all()
+    pto = daily[daily["arm"].str.contains("PTO-")]
+    fcr_decision = pd.to_datetime(pto["delivery_date"].map(lambda d: decision_by_hand(d, "FCR")), utc=True)
+    assert (pto["decision_ts_fcr"] == fcr_decision).all() and (pto["inputs_available_max"] < fcr_decision).all()
+
+
+def test_battery_ledger_recomputed_from_raw_prices():
+    """The ledger sums to each day's P&L; FCR and DA cash recomputed from the raw price tables."""
+    daily = table("battery", "battery_validation_daily.parquet").set_index(["arm", "delivery_date"])["pnl_eur"]
+    ledger = table("battery", "battery_validation_ledger.parquet")
+    assert set(ledger["reason"]) <= {"fcr", "da", "curtail", "degr"}
+    per_day = ledger.groupby(["arm", "delivery_date"])["cash_eur"].sum().reindex(daily.index)
+    assert np.allclose(per_day.to_numpy(), daily.to_numpy(), rtol=0, atol=1e-6)
+    fcr = table("fcr", "fcr_de_price.parquet")[["block_start_ts", "settlement_price_eur_mw"]]
+    f = ledger[ledger["reason"] == "fcr"].merge(fcr, left_on="ts", right_on="block_start_ts", how="left",
+                                                validate="many_to_one")
+    assert np.allclose(f["cash_eur"], f["qty"] * f["settlement_price_eur_mw"])
+    prices = table("entsoe", "da_price.parquet").query("zone == 'DE-LU'")[["event_ts", "price_eur_mwh"]]
+    da = ledger[ledger["reason"] == "da"].merge(prices, left_on="ts", right_on="event_ts", how="left",
+                                                validate="many_to_one")
+    sign = np.where(da["side"] == "sell", 1.0, -1.0)
+    assert np.allclose(da["cash_eur"], sign * da["qty"] * da["price_eur_mwh"])
+
+
+def test_battery_summary_contract():
+    s = table("scores", "battery_validation_summary.parquet").set_index("arm")
+    assert set(s.index) == BATTERY_ARMS
+    assert s["days"].eq(len(scoring.days_between(*scoring.VALIDATION))).all()  # common days = all days
+    assert s.loc["PF", "pct_of_pf"] == pytest.approx(100) and (s["pct_of_pf"] <= 100 + 1e-9).all()
+    assert np.allclose(s["eur_per_mw_yr"], 365 * s["mean_pnl_eur_day"] / 10)
+    assert (s.loc[s.index.str.startswith("DA-"), "fcr_share"] == 0).all()
+    assert s.loc[s.index.str.contains("PTO-"), "crps_de_lu"].notna().all()
+    assert set(battery.MODELS) == {a.removeprefix("PTO-") for a in s.index if a.startswith("PTO-")}

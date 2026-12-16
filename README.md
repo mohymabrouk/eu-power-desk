@@ -7,13 +7,17 @@ Research project: point-in-time EU power data, day-ahead price forecasts and bat
 ```powershell
 uv sync                                   # create .venv from uv.lock
 copy .env.example .env                    # then fill in the keys
-uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf, calendars, zones, weather, features, a0, a1, a2, a3
+uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf, calendars, zones, weather, features, a0, a1, a2, a3, battery
 uv run pytest                             # logic tests; data contracts run only where data/ exists
 ```
 
 Model arms (validation window only until the pre-registration is stamped): `a0` seasonal naives, `a1` LEAR-QRA,
 `a2` LightGBM quantiles, `a3` Chronos-2 zero-shot on CPU (downloads the pinned `amazon/chronos-2` weights, ~0.5 GB,
 once). torch comes from PyTorch's CPU-only index.
+
+`battery` runs a 10 MW / 20 MWh DE-LU battery over the validation days: FCR offer first, then the day-ahead schedule
+(MILP, HiGHS through scipy), on each model's median and with perfect foresight as the upper bound. `settle` checks
+and settles every schedule independently of the optimiser.
 
 Stamping and live jobs (needs `openssl`; Git for Windows ships one):
 
