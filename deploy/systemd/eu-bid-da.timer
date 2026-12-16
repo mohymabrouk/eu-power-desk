@@ -1,0 +1,15 @@
+# The decision is at 11:30 on the day before delivery. 5 min after each try of eu-forecast-wx.timer, whose forecast it waits
+# for until 10:50. The 11:25 run is the last call: a strategy still without a bid does not trade.
+[Unit]
+Description=eu_power_desk battery day-ahead bid: every 10 min 08:55-11:25 Berlin until tomorrow's is issued
+
+[Timer]
+OnCalendar=*-*-* 08:55:00 Europe/Berlin
+OnCalendar=*-*-* 09,10:05,15,25,35,45,55:00 Europe/Berlin
+OnCalendar=*-*-* 11:05,15,25:00 Europe/Berlin
+AccuracySec=1s
+Persistent=true
+Unit=eu-bid@bid-da.service
+
+[Install]
+WantedBy=timers.target

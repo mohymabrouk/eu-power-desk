@@ -1,0 +1,20 @@
+# One job of the battery bids (%i = bid-fcr | bid-da | seed-bids): eu-bid-fcr.timer, eu-bid-da.timer, seed-bids by hand.
+# Simulated bids: nothing is sent to an exchange. Own lock, so a slow solver or stamp server cannot hold up the forecasts;
+# these jobs only read the live store and write their own files.
+[Unit]
+Description=eu_power_desk battery bid job: %i
+Wants=network-online.target
+After=network-online.target
+OnFailure=eu-alert@%N.service
+
+[Service]
+Type=oneshot
+Slice=eudesk.slice
+User=ubuntu
+WorkingDirectory=/home/ubuntu/eu_power_desk
+# Chronos-2 (seed-bids only) comes from the local cache; the other jobs keep their cores.
+Environment=HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
+Nice=5
+ExecStart=/usr/bin/flock -w 240 /home/ubuntu/eu_power_desk/data/.bid.lock /home/ubuntu/.local/bin/uv run --no-sync python -m eu_power_desk.daily %i
+# A hanging attempt is stopped before the next one is due (every 10 min for the day-ahead bid).
+TimeoutStartSec=8min

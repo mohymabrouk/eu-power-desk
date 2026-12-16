@@ -1,0 +1,14 @@
+# The decision is at 07:30 on the day before delivery. The job does nothing once both strategies have an on-time bid.
+# Persistent: after a reboot between 06:47 and 07:30 there would be no other attempt.
+[Unit]
+Description=eu_power_desk battery FCR bid: 05:17, 05:47, 06:17, 06:47 Berlin
+
+[Timer]
+OnCalendar=*-*-* 05:17,47:00 Europe/Berlin
+OnCalendar=*-*-* 06:17,47:00 Europe/Berlin
+AccuracySec=1s
+Persistent=true
+Unit=eu-bid@bid-fcr.service
+
+[Install]
+WantedBy=timers.target

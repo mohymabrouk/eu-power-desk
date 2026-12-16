@@ -31,7 +31,7 @@ Stamping and live jobs (needs `openssl`; Git for Windows ships one):
 ```powershell
 uv run python -m eu_power_desk.stamp FILE             # RFC 3161 tokens (freeTSA, DigiCert, Sectigo) + OpenTimestamps
 uv run python -m eu_power_desk.stamp --verify FILE    # check the tokens and the Bitcoin proof
-uv run python -m eu_power_desk.daily JOB              # prices | load | fcr | forecast | score (times in daily.py)
+uv run python -m eu_power_desk.daily JOB              # prices | load | fcr | forecast | bid-fcr | ... (times in daily.py)
 ```
 
 Live jobs on the server (Linux, one machine only: the decision log is append-only). The systemd timers in
@@ -54,6 +54,18 @@ sudo systemctl start eu-wx@seed-wx.service              # once: past forecasts t
 sudo systemctl start eu-wx@fit-wx.service               # first model; later ones are fitted on the first of each month
 sudo systemctl enable --now eu-fit-wx.timer eu-forecast-wx.timer
 journalctl -u 'eu-wx@*' --since today
+```
+
+Battery bids: every day the DE-LU battery is bid for tomorrow with both strategies (schedule on the median, and price
+scenarios), FCR by 07:30 and day-ahead by 11:30 Berlin. Simulated: nothing is sent to an exchange. Each bid is a JSON file
+in `data/live/bids/`, stamped before its decision time or counted as missed (`decision_log_bids.csv`). The day-ahead bid
+waits for the weather forecast until 10:50 and then falls back, step by step, to simpler forecasts and finally to no
+trade. The score job settles the bids on realised prices (`battery_pnl.csv`).
+
+```bash
+sudo systemctl start eu-bid@seed-bids.service           # once, after seed-wx: past forecasts behind the price scenarios
+sudo systemctl enable --now eu-bid-fcr.timer eu-bid-da.timer
+journalctl -u 'eu-bid@*' --since today
 ```
 
 Failures Python cannot report reach Telegram through `deploy/alert.sh`: a job unit that fails for any reason

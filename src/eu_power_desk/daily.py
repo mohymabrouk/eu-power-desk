@@ -22,6 +22,14 @@ Weather forecast, next to the one above and independent of it (live_weather.py; 
   seed-wx      once, by hand   A2_WX's earlier out-of-sample forecasts, which the recalibration learns from
 These jobs only read the live store; they write forecast_wx_*.csv files and decision_log_wx.csv.
 
+Battery bids for DE-LU, simulated, two strategies side by side (live_battery.py: fallbacks, files; own lock, own log):
+  bid-fcr      05:17, 05:47, 06:17, 06:47   FCR MW for D from the 14:22 forecast, decision 07:30 on D-1
+  bid-da       08:55 .. 11:25  every 10 min: day-ahead orders for D, decision 11:30. Waits for the weather forecast until
+                               10:50, then takes the 14:22 one; at 11:25 a strategy still without a bid does not trade
+  seed-bids    once, by hand   past forecasts, which the price scenarios of the stochastic strategy need
+Both do nothing once each strategy has an on-time bid. They only read the live store; they write bids/D/*.json and
+decision_log_bids.csv. The score job settles the bids (battery_pnl.csv) and adds their line to the heartbeat.
+
 Point-in-time: live rows get available_ts = the time this machine first saw the value (pit_quality live_logged),
 so a value fetched late is honestly late. Each fetch keeps its raw response under data/raw/entsoe_live/.
 A forecast counts only with a verified RFC 3161 token dated before 11:30 on D-1 (decision_log.csv).
@@ -31,13 +39,15 @@ Alerts and the daily heartbeat go to Telegram (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT
 A heartbeat that reached Telegram is recorded in data/logs/last_heartbeat.txt; on the server, deploy/alert.sh
 alerts at 16:00 if it is missing and whenever a job's unit fails (even before Python starts).
 Run: uv run python -m eu_power_desk.daily JOB [--day YYYY-MM-DD]
-(forecast, fit-wx and seed-wx default to the first day whose 11:30 decision is still ahead; the others to tomorrow)
+(forecast, fit-wx, seed-wx and seed-bids default to the first day whose 11:30 decision is still ahead; the others to
+tomorrow)
 """
 
 from __future__ import annotations
 
 import argparse
 import gzip
+import json
 import traceback
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -49,7 +59,7 @@ from . import a0, a3, entsoe, fcr, scoring, stamp
 from .calendars import day_hours
 from .common import (BERLIN, DATA, USER_AGENT, Fetcher, berlin_ts, env, now_utc, redact, setup_logging,
                      write_bytes_atomic, write_parquet)
-from .features import LeakageError, decision_ts
+from .features import LeakageError, decision_ts, target_index
 from .scoring import QCOLS
 
 LIVE = DATA / "live"
@@ -68,6 +78,7 @@ HISTORY_DAYS = 70  # A0 needs D-7 plus 28 days of errors at lag 7 (35 days); the
 CHRONOS_DAYS = a3.CONTEXT // 96 + 2  # Chronos-2's context: 8192 quarter-hours = 85.3 days
 WX_MODEL = "A2_WX"  # + "_CAL" recalibrated: the weather forecast (live_weather.py)
 WX_ALERT_FROM = (11, 0)  # Berlin; before this, an ECMWF run that is not complete yet is normal
+BID_LOG = "decision_log_bids.csv"
 _pipeline = None
 
 
@@ -233,7 +244,7 @@ def fcr_job(d: date, log) -> list[str]:
 def read_log(name: str = "decision_log.csv") -> pd.DataFrame:
     path = LIVE / name
     if not path.exists():
-        return pd.DataFrame(columns=["delivery_date", "on_time", "file", "zones_complete", "created_ts"])
+        return pd.DataFrame(columns=["delivery_date", "stage", "strategy", "on_time", "file", "zones_complete", "created_ts"])
     dl = pd.read_csv(path, parse_dates=["first_gen_time", "deadline", "created_ts"])
     dl["delivery_date"] = pd.to_datetime(dl["delivery_date"]).dt.date
     return dl
@@ -260,6 +271,27 @@ def issued(d: date, log_name: str) -> bool:
     return bool(((done["delivery_date"] == d) & (done["zones_complete"] >= len(entsoe.ZONES))).any())
 
 
+def stamp_file(path: Path, name: str, deadline: pd.Timestamp, log) -> tuple[dict, list[str]]:
+    """Stamp a file. Returns (the decision-log columns about its stamp, alerts)."""
+    s = stamp.stamp(path, log=log)
+    first = s["first_gen_time"]
+    margin = (deadline - pd.Timestamp(first)).total_seconds() if first is not None else None
+    row = {
+        "first_gen_time": first.isoformat() if first else "", "deadline": deadline.isoformat(),
+        "margin_s": margin if margin is not None else "", "on_time": bool(margin is not None and margin > 0),
+        "tsa_ok": "+".join(s["tsa_ok"]), "tsa_failed": "+".join(s["tsa_failed"]), "ots_calendars": s["ots_calendars"],
+    }
+    alerts = []
+    if not row["on_time"]:
+        alerts.append(f"{name}: MISSED, no verified token before {deadline.tz_convert(BERLIN):%H:%M} Berlin "
+                      f"(tokens: {s['tsa_ok'] or 'none'}; failed: {s['tsa_failed']})")
+    elif margin < MIN_MARGIN_S:
+        alerts.append(f"{name}: on time but only {margin:.0f} s before the deadline")
+    if s["ots_calendars"] < 2:
+        alerts.append(f"{name}: OpenTimestamps accepted by {s['ots_calendars']} calendars")
+    return {"sha256": s["sha256"], **row}, alerts
+
+
 def issue(fc: pd.DataFrame, d: date, name: str, need: list[str], skipped: int, log_name: str, log,
           extra: dict | None = None) -> list[str]:
     """Write a forecast file, stamp it and append its row (plus `extra` columns) to a decision log. Returns alerts.
@@ -273,33 +305,20 @@ def issue(fc: pd.DataFrame, d: date, name: str, need: list[str], skipped: int, l
     path.parent.mkdir(parents=True, exist_ok=True)
     out = fc.assign(**{c: fc[c].map(lambda t: t.isoformat()) for c in ("event_ts", "issued_ts", "inputs_available_max")})
     out.to_csv(path, index=False, float_format="%.4f", lineterminator="\n")
-    s = stamp.stamp(path, log=log)
-    first = s["first_gen_time"]
-    margin = (deadline - pd.Timestamp(first)).total_seconds() if first is not None else None
+    stamped, alerts = stamp_file(path, f"{name} {d}", deadline, log)
     zones = fc[fc["model"].isin(need)].groupby("zone")["model"].nunique()
     complete = int((zones == len(need)).sum())
     row = {
         "delivery_date": str(d), "stage": "DA", "models": "+".join(sorted(fc["model"].unique())), "file": path.relative_to(LIVE).as_posix(),
-        "sha256": s["sha256"], "rows": len(fc), "zones_complete": complete, "skipped": skipped,
-        "first_gen_time": first.isoformat() if first else "", "deadline": deadline.isoformat(),
-        "margin_s": margin if margin is not None else "", "on_time": bool(margin is not None and margin > 0),
-        "tsa_ok": "+".join(s["tsa_ok"]), "tsa_failed": "+".join(s["tsa_failed"]), "ots_calendars": s["ots_calendars"],
+        "sha256": stamped.pop("sha256"), "rows": len(fc), "zones_complete": complete, "skipped": skipped, **stamped,
         "inputs_available_max": fc["inputs_available_max"].max().isoformat() if len(fc) else "",
         "created_ts": created.isoformat(), **(extra or {}),
     }
     append_csv(LIVE / log_name, pd.DataFrame([row]))
     log.info("REPORT %s %s: %s", name, d, row)
-    alerts = []
-    if not row["on_time"]:
-        alerts.append(f"{name} {d}: MISSED, no verified token before {deadline.tz_convert(BERLIN):%H:%M} Berlin "
-                      f"(tokens: {s['tsa_ok'] or 'none'}; failed: {s['tsa_failed']})")
-    elif margin < MIN_MARGIN_S:
-        alerts.append(f"{name} {d}: on time but only {margin:.0f} s before the deadline")
     if complete < len(entsoe.ZONES):
         alerts.append(f"{name} {d}: {complete}/{len(entsoe.ZONES)} zones complete "
                       f"({skipped} model-zone forecasts skipped)")
-    if s["ots_calendars"] < 2:
-        alerts.append(f"{name} {d}: OpenTimestamps accepted by {s['ots_calendars']} calendars")
     return alerts
 
 
@@ -329,9 +348,9 @@ def forecast_job(d: date, log, fetch: bool = True) -> list[str]:
 
 # The weather jobs import live_weather themselves: a problem in it, LightGBM or recal.py cannot stop the other jobs.
 
-def first_time(text: str) -> bool:
+def first_time(text: str, name: str = "wx_alerts.txt") -> bool:
     """forecast-wx tries every 10 minutes: each problem is reported once (the texts name the day or run they mean)."""
-    path, text = LIVE / "wx_alerts.txt", " ".join(text.split())
+    path, text = LIVE / name, " ".join(text.split())
     if path.exists() and text in path.read_text(encoding="utf-8").splitlines():
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -438,6 +457,221 @@ def _forecast_wx(d: date, log) -> list[str]:
     return alerts + issue(fc, d, "forecast-wx", [WX_MODEL], len(entsoe.ZONES) - zones, "decision_log_wx.csv", log, extra)
 
 
+# The battery bids, the same way: live_battery is imported inside, so a problem in it or in a solver stops only them.
+
+def unchanged(file: str, sha256: str) -> Path:
+    """Path of a logged file; raises if its content is not what was logged (and stamped)."""
+    if stamp.sha256_file(LIVE / file) != sha256:
+        raise RuntimeError(f"{file} changed after it was stamped")
+    return LIVE / file
+
+
+def on_time_bids(dl: pd.DataFrame) -> pd.DataFrame:
+    """The bids that count: per delivery day, stage and strategy the first one with a token before its decision."""
+    return dl[dl["on_time"] == True].drop_duplicates(["delivery_date", "stage", "strategy"])  # noqa: E712
+
+
+def bid_forecast(model: str, d: date, zone: str):
+    """(the zone's rows for d, {file, sha256}) of a live forecast, None without one. An on-time file goes first, then
+    the newest; one whose own stamp failed will do, since the bid's stamp covers its hash."""
+    dl = read_log("decision_log_wx.csv" if model.startswith(WX_MODEL) else "decision_log.csv")
+    dl = dl[dl["delivery_date"] == d]
+    for _, r in dl.assign(ok=dl["on_time"] == True).sort_values(["ok", "created_ts"]).iloc[::-1].iterrows():  # noqa: E712
+        fc = read_forecast(unchanged(r["file"], r["sha256"]))
+        fc = fc[(fc["model"] == model) & (fc["zone"] == zone)].sort_values("event_ts")
+        if pd.DatetimeIndex(fc["event_ts"]).equals(target_index(d)):
+            return fc, {"file": r["file"], "sha256": r["sha256"]}
+    return None
+
+
+def bid_history(model: str, before: date, zone: str) -> pd.DataFrame:
+    """The zone's earlier forecasts of a model: the seed file, then the stamped live files (these win)."""
+    seed = LIVE / "bids_history_seed.parquet"
+    if not seed.exists():
+        raise RuntimeError("no past forecasts: run seed-bids once")
+    files = best_on_time(read_log("decision_log_wx.csv" if model.startswith(WX_MODEL) else "decision_log.csv"))["file"]
+    df = pd.concat([pd.read_parquet(seed), *(read_forecast(LIVE / f) for f in files.tail(100))], ignore_index=True)
+    df = df[(df["model"] == model) & (df["zone"] == zone) & (df["delivery_date"] < before)]
+    return df.drop_duplicates("event_ts", keep="last")
+
+
+def seed_bids_job(d: date, log) -> list[str]:
+    """Once: the past forecasts before the first live day d (live_battery.seed). Never in a decision log."""
+    from . import live_battery as lb
+    from .stochastic import MIN_HISTORY
+
+    path = LIVE / "bids_history_seed.parquet"
+    if path.exists():
+        log.info("seed-bids: %s exists, nothing to do (delete it to build it again)", path.name)
+        return []
+    prices = asof_prices(decision_ts(d))
+    out = lb.seed(d, prices[prices["zone"] == lb.ZONE], wx_history(d), chronos_pipeline())
+    write_parquet(out, path)
+    n = out.groupby(["model", "origin"])["delivery_date"].nunique().unstack(fill_value=0)
+    log.info("REPORT seed-bids: past days per model, up to %s:\n%s", out["delivery_date"].max(), n.to_string())
+    return [f"seed-bids: only {k} past days of {m}, the scenarios need {MIN_HISTORY}" for m, k in n.sum(axis=1).items()
+            if k < MIN_HISTORY]
+
+
+def bid_job(stage: str, d: date, log) -> list[str]:
+    """One attempt at both strategies' bids for a stage. Errors become alerts (once each): the timer tries again."""
+    try:
+        alerts = _bid(stage, d, log)
+    except Exception as e:
+        log.error("bid-%s %s failed:\n%s", stage.lower(), d, redact(traceback.format_exc()))
+        alerts = [f"bid-{stage.lower()} {d}: FAILED ({redact(f'{type(e).__name__}: {e}')[:300]})"]
+    for a in alerts:
+        log.warning("bid-%s: %s", stage.lower(), a)
+    return [a for a in alerts if first_time(a, "bid_alerts.txt")]
+
+
+def _bid(stage: str, d: date, log) -> list[str]:
+    from . import live_battery as lb
+
+    name, deadline = f"bid-{stage.lower()} {d}", decision_ts(d, stage)
+    have = on_time_bids(read_log(BID_LOG)).query("delivery_date == @d").set_index(["stage", "strategy"])
+    todo = [s for s in lb.STRATEGIES if (stage, s) not in have.index]
+    if not todo:
+        log.info("%s: every strategy has an on-time bid, nothing to do", name)
+        return upgrade_bids(d, log)
+    if now_utc() >= deadline:
+        return [f"{name}: MISSED, no bid with a token before {deadline.tz_convert(BERLIN):%H:%M} Berlin for {', '.join(todo)}"]
+    if stage == "DA" and now_utc() < decision_ts(d, "FCR"):  # started by hand for a later day: the FCR MW are still open
+        log.info("%s: the FCR stage is not over yet, nothing to do", name)
+        return []
+    models = lb.models_now(d, stage, now_utc())
+    if models == lb.WEATHER and d not in set(read_log("decision_log_wx.csv")["delivery_date"]):
+        log.info("%s: waiting for the weather forecast", name)
+        return []
+    try:
+        pi = lb.battery.fcr_forecast(pd.read_parquet(FCR_DE), d)
+    except Exception as e:  # stage 1 cannot bid without it, stage 2 does not need it
+        log.error("%s: no FCR price expectation: %s", name, redact(f"{type(e).__name__}: {e}")[:300])
+        pi = None
+
+    def history(model: str):
+        prices = asof_prices(deadline)
+        return bid_history(model, d, lb.ZONE), prices[prices["zone"] == lb.ZONE]
+
+    alerts, notes = [], {}  # notes: what went wrong -> the strategies it happened to
+    for strategy in todo:
+        path = LIVE / "bids" / str(d) / f"{stage}_{strategy}.json"
+        try:
+            if not path.exists():  # else a bid whose stamp failed: it is stamped again, never made again
+                r, fcr_bid = None, None
+                if stage == "DA" and ("FCR", strategy) in have.index:
+                    fcr_bid = have.loc[("FCR", strategy), ["file", "sha256"]].to_dict()
+                    r = lb.read_bid(json.loads(unchanged(**fcr_bid).read_text(encoding="utf-8"))).fcr.to_numpy()
+                elif stage == "DA":
+                    r = [0] * FCR_BLOCKS
+                    notes.setdefault("no FCR bid on time, so the day-ahead bid is made without FCR", []).append(strategy)
+                art, why = None, []
+                if deadline - now_utc() > lb.NO_SOLVE:
+                    art, why = lb.make(strategy, d, stage, models, lambda m: bid_forecast(m, d, lb.ZONE), history, pi, r, log)
+                if art is None and deadline - now_utc() <= lb.LAST_CALL[stage]:
+                    art, why = lb.no_trade(strategy, d, stage, r), [*why, "no bid in time, so no trade"]
+                if why:
+                    level = f"level {art['fallback_level']} ({art['forecast_model'] or 'no trade'})" if art else "no bid yet"
+                    notes.setdefault(f"{level}: {'; '.join(why)}", []).append(strategy)
+                if art is None:
+                    continue
+                write_bytes_atomic(path, lb.to_bytes({**art, "fcr_bid": fcr_bid}))
+            alerts += issue_bid(path, name, deadline, log)
+        except Exception as e:  # one strategy's problem must not cost the other its bid
+            log.error("%s %s failed:\n%s", name, strategy, redact(traceback.format_exc()))
+            notes.setdefault(f"FAILED ({redact(f'{type(e).__name__}: {e}')[:300]})", []).append(strategy)
+    return [f"{name} {', '.join(who)}: {text}" for text, who in notes.items()] + alerts
+
+
+def issue_bid(path: Path, name: str, deadline: pd.Timestamp, log) -> list[str]:
+    """Stamp a bid file and append its row to the bids' decision log. Returns alerts."""
+    art = json.loads(path.read_text(encoding="utf-8"))
+    if art["inputs_available_max"] and pd.Timestamp(art["inputs_available_max"]) >= deadline:
+        raise LeakageError(f"{path.name} used an input published after the decision time")
+    stamped, alerts = stamp_file(path, f"{name} {art['strategy']}", deadline, log)
+    volume = {side: sum(o["mw"] for o in art["da_orders"] if o["side"] == side) / 4 for side in ("sell", "buy")}
+    row = {k: art[k] for k in ("delivery_date", "stage", "strategy", "primary", "fallback_level", "forecast_model")}
+    row |= {"file": path.relative_to(LIVE).as_posix(), "sha256": stamped.pop("sha256"),
+            "fcr_mw": "-".join(str(b["mw"]) for b in art["fcr_mw"]), "orders": len(art["da_orders"]),
+            "sell_mwh": round(volume["sell"], 3), "buy_mwh": round(volume["buy"], 3), **stamped,
+            "inputs_available_max": art["inputs_available_max"] or "", "created_ts": art["created_ts"]}
+    append_csv(LIVE / BID_LOG, pd.DataFrame([row]))
+    log.info("REPORT %s: %s", name, row)
+    return alerts
+
+
+def upgrade_bids(d: date, log) -> list[str]:
+    """Fetch the Bitcoin proofs of the bids before d. Here, not in the score job: a slow calendar server must not hold
+    up the heartbeat."""
+    alerts = []
+    for ots in [p for p in sorted((LIVE / "bids").glob("*/*.json.ots")) if p.parent.name < str(d)][-28:]:  # four a day
+        try:
+            stamp.ots_upgrade(ots.with_suffix(""), log=log)
+        except Exception as e:
+            alerts.append(f"ots upgrade {ots.parent.name}/{ots.stem}: {redact(str(e))[:150]}")
+    return alerts
+
+
+def settle_bids(actual: pd.DataFrame, log) -> tuple[list[str], str]:
+    """Settle every day with an on-time bid once its prices and FCR results are in; append to battery_pnl.csv. A late or
+    missing stage counts as not bid: FCR without day-ahead orders, or nothing at all. Returns (alerts, heartbeat line)."""
+    dl = read_log(BID_LOG)
+    if dl.empty:
+        return [], ""
+    from . import live_battery as lb
+
+    path = LIVE / "battery_pnl.csv"
+    done = set(map(tuple, pd.read_csv(path)[["delivery_date", "strategy"]].to_numpy())) if path.exists() else set()
+    prices, fcr_de = actual[actual["zone"] == lb.ZONE], pd.read_parquet(FCR_DE)
+    alerts = []
+    for d, of_day in on_time_bids(dl).groupby("delivery_date"):
+        try:
+            bids = {}
+            for strategy, g in of_day.groupby("strategy"):
+                g = g.set_index("stage")
+                if (str(d), strategy) in done:
+                    continue
+                arts = {stage: json.loads(unchanged(r["file"], r["sha256"]).read_text(encoding="utf-8")) for stage, r in g.iterrows()}
+                columns = {f"{x}_{stage.lower()}": g[x].get(stage, "") for x in ("fallback_level", "forecast_model", "file")
+                           for stage in ("FCR", "DA")}
+                bids[strategy] = lb.read_bid(arts.get("DA") or arts["FCR"]), {
+                    "primary": strategy == lb.PRIMARY, "fcr_on_time": "FCR" in arts, "da_on_time": "DA" in arts, **columns,
+                    "settled_ts": now_utc().isoformat()}
+            if bids:
+                rows, more = lb.settle_day(d, bids, prices[prices["delivery_date"] == d], fcr_de[fcr_de["delivery_date"] == d])
+                alerts += [f"battery: {a}" for a in more]
+                if len(rows):
+                    append_csv(path, rows)
+                    log.info("REPORT battery %s:\n%s", d, rows.drop(columns=["file_fcr", "file_da"]).T.to_string())
+                else:
+                    log.info("battery %s: prices or FCR results not complete yet", d)
+        except Exception as e:  # a day with a problem must not hold up the others
+            log.error("battery %s not settled:\n%s", d, redact(traceback.format_exc()))
+            alerts.append(f"battery: {d} not settled ({redact(f'{type(e).__name__}: {e}')[:200]})")
+    return alerts, bids_heartbeat(dl, path, [lb.PRIMARY, *(s for s in lb.STRATEGIES if s != lb.PRIMARY)])
+
+
+def bids_heartbeat(dl: pd.DataFrame, pnl_path: Path, strategies: list[str]) -> str:
+    """One heartbeat line for the battery bids: days with both stages on time, and the last settled day."""
+    first = min(dl["delivery_date"])
+    days = scoring.days_between(first, next_forecast_day() - timedelta(days=1))  # every day whose decisions are past
+    ok = on_time_bids(dl)
+    parts = []
+    for s in strategies:
+        g = ok[(ok["strategy"] == s) & ok["delivery_date"].isin(days)].groupby("delivery_date")
+        both = g["stage"].nunique() == 2
+        worse = int((g["fallback_level"].max()[both] > 0).sum())
+        parts.append(f"{s} {int(both.sum())}/{len(days)} days on time" + (f" ({worse} with a fallback)" if worse else ""))
+    text = f"battery bids since {first}: {', '.join(parts)}"
+    if pnl_path.exists():
+        pnl = pd.read_csv(pnl_path)
+        last = pnl[pnl["delivery_date"] == pnl["delivery_date"].max()].set_index("strategy")
+        text += f"; {last['delivery_date'].iloc[0]} (simulated): " + ", ".join(
+            f"{s} {last.loc[s, 'pnl_eur_mw']:.0f} EUR/MW = {last.loc[s, 'pct_of_pf']:.0f}% of perfect foresight, "
+            f"curtailed {last.loc[s, 'curtailed_mwh']:.1f} MWh" for s in strategies if s in last.index)
+    return text
+
+
 def read_forecast(path: Path) -> pd.DataFrame:
     fc = pd.read_csv(path)
     for c in ("event_ts", "issued_ts", "inputs_available_max"):
@@ -465,10 +699,10 @@ def score_log(dl: pd.DataFrame, actual: pd.DataFrame, scores_path: Path, log) ->
 
 
 def score_job(log, upgrade: bool = True) -> tuple[list[str], str]:
-    """Score the forecasts of both decision logs. Returns (alerts, heartbeat text)."""
+    """Score the forecasts of both decision logs, settle the battery bids. Returns (alerts, heartbeat text)."""
     dl, actual, scores_path = read_log(), asof_prices(), LIVE / "scores.csv"
     score_log(dl, actual, scores_path, log)
-    alerts, wx_line = [], ""
+    alerts, wx_line, bid_line = [], "", ""
     try:  # the weather forecast must never cost the main record its scores or the heartbeat
         wx = read_log("decision_log_wx.csv")
         score_log(wx, actual, scores_path, log)
@@ -476,6 +710,12 @@ def score_job(log, upgrade: bool = True) -> tuple[list[str], str]:
     except Exception as e:
         log.error("score: weather forecast failed:\n%s", redact(traceback.format_exc()))
         alerts.append(f"score: weather forecast not scored ({redact(f'{type(e).__name__}: {e}')[:200]})")
+    try:  # nor may the battery bids
+        more, bid_line = settle_bids(actual, log)
+        alerts += more
+    except Exception as e:
+        log.error("score: battery bids failed:\n%s", redact(traceback.format_exc()))
+        alerts.append(f"score: battery bids not settled ({redact(f'{type(e).__name__}: {e}')[:200]})")
     if upgrade:
         for ots in sorted((LIVE / "forecasts").glob("*/*.csv.ots"))[-28:]:  # two files a day
             csv = ots.with_suffix("")
@@ -483,8 +723,7 @@ def score_job(log, upgrade: bool = True) -> tuple[list[str], str]:
                 stamp.ots_upgrade(csv, log=log)
             except Exception as e:
                 alerts.append(f"ots upgrade {csv.name}: {redact(str(e))[:150]}")
-    text = heartbeat(dl, scores_path)
-    return alerts, f"{text}\n{wx_line}" if wx_line else text
+    return alerts, "\n".join(x for x in (heartbeat(dl, scores_path), wx_line, bid_line) if x)
 
 
 def live_record(dl: pd.DataFrame) -> tuple[date, list[date], list[date]]:
@@ -548,12 +787,13 @@ def mark_heartbeat() -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description="daily live jobs")
-    p.add_argument("job", choices=["prices", "load", "fcr", "forecast", "score", "fit-wx", "forecast-wx", "seed-wx"])
+    p.add_argument("job", choices=["prices", "load", "fcr", "forecast", "score", "fit-wx", "forecast-wx", "seed-wx",
+                                   "bid-fcr", "bid-da", "seed-bids"])
     p.add_argument("--day", type=date.fromisoformat, help="delivery day (default: tomorrow, Berlin)")
     p.add_argument("--no-notify", action="store_true", help="log alerts instead of sending them")
     a = p.parse_args()
     log = setup_logging("daily")
-    d = a.day or (next_forecast_day() if a.job in ("forecast", "fit-wx", "seed-wx") else tomorrow())
+    d = a.day or (next_forecast_day() if a.job in ("forecast", "fit-wx", "seed-wx", "seed-bids") else tomorrow())
     send = (lambda text: log.info("ALERT (not sent) %s", text)) if a.no_notify else (lambda text: notify(text, log))
     try:
         heartbeat_text = None
@@ -571,6 +811,10 @@ def main() -> None:
             alerts = fit_wx_job(d, log)
         elif a.job == "seed-wx":
             alerts = seed_wx_job(d, log)
+        elif a.job in ("bid-fcr", "bid-da"):
+            alerts = bid_job(a.job.removeprefix("bid-").upper(), d, log)
+        elif a.job == "seed-bids":
+            alerts = seed_bids_job(d, log)
         else:
             alerts, heartbeat_text = score_job(log)
     except Exception as e:
