@@ -8,7 +8,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
-from eu_power_desk import a0, entsoe, features, scoring
+from eu_power_desk import a0, a1, entsoe, features, scoring
 from eu_power_desk.calendars import day_hours
 from eu_power_desk.common import DATA, berlin_ts
 
@@ -163,6 +163,145 @@ def test_a0_reported_crps_recomputed_by_hand():
         per_qh = 2 * np.trapezoid(integrand, taus, axis=1)  # trapezoid rule over tau, written out independently
         daily = pd.Series(per_qh).groupby(df.loc[sel, "delivery_date"].to_numpy()).mean()
         assert daily.mean() == pytest.approx(summary.loc[("NL", model), "crps"], rel=1e-9)
+
+
+# ---------------------------------------------------------------- forecast tables of every arm (validation)
+
+# Table -> the models it holds: a0 has both floors plus the NAIVE_D1 check, a3 has Chronos-2 with and without
+# calendar covariates. A model name lives in one table only (the arms concatenate the tables for scoring).
+FORECASTS = {
+    "a0_validation": {"A0", "A0_EPF", "NAIVE_D1"},
+    "a1_validation": {"A1"},
+    "a2_validation": {"A2"},
+    "a3_validation": {"A3", "A3_NOCOV"},
+}
+QUANTILES = ["q01", *(f"q{k:02d}" for k in range(5, 100, 5)), "q99"]  # G21 written out again, not read from scoring
+FORECAST_COLUMNS = ["model", "zone", "delivery_date", "event_ts", "issued_ts", "inputs_available_max", *QUANTILES]
+# Finding 2026-12-16: Chronos-2's q01 lies below the SDAC floor (-500 EUR/MWh) on 89 quarter-hours in October 2025
+# (A3 79, A3_NOCOV 10; q05 and up are inside); a3.py writes the model's quantiles unclipped. Strict: once a3 clips
+# (or the table is rebuilt clean) this XPASSes and fails, so the mark has to be removed.
+A3_BELOW_FLOOR = pytest.mark.xfail(strict=True, reason="A3 q01 below the SDAC price floor on 89 rows (a3 does not clip)")
+
+
+def forecast_table(name: str) -> pd.DataFrame:
+    return table("forecasts", f"{name}.parquet")
+
+
+@pytest.mark.parametrize("name", FORECASTS)
+def test_forecast_schema(name):
+    fc = forecast_table(name)
+    assert list(fc.columns) == FORECAST_COLUMNS and scoring.QCOLS == QUANTILES
+    assert set(fc["model"]) == FORECASTS[name]
+    assert pd.api.types.is_string_dtype(fc["model"]) and pd.api.types.is_string_dtype(fc["zone"])
+    assert all(type(d) is date for d in fc["delivery_date"].unique())  # Berlin delivery day as a plain date
+    for col in ("event_ts", "issued_ts", "inputs_available_max"):
+        assert isinstance(fc[col].dtype, pd.DatetimeTZDtype) and str(fc[col].dt.tz) == "UTC", col
+    assert (fc[QUANTILES].dtypes == "float64").all()
+    assert not fc.isna().any().any()
+
+
+@pytest.mark.parametrize("name", FORECASTS)
+def test_forecast_quantiles_finite_and_non_decreasing(name):
+    q = forecast_table(name)[QUANTILES].to_numpy()
+    assert np.isfinite(q).all()
+    assert (np.diff(q, axis=1) >= 0).all()  # q01 <= q05 <= ... <= q99 on every row
+
+
+@pytest.mark.parametrize("name", FORECASTS)
+def test_forecast_covers_every_validation_zone_day(name):
+    """Every model, zone and validation day, nothing from the locked test window, rows per day as the DST calendar."""
+    fc = forecast_table(name)
+    days = scoring.days_between(*scoring.VALIDATION)
+    assert set(fc["delivery_date"]) == set(days)
+    assert not fc["delivery_date"].between(*scoring.TEST).any()
+    assert set(fc["zone"]) == set(entsoe.ZONES)
+    n = fc.groupby(["model", "zone", "delivery_date"]).size()
+    assert len(n) == len(FORECASTS[name]) * len(entsoe.ZONES) * len(days)  # no model-zone-day skipped
+    assert (n.to_numpy() == n.index.get_level_values("delivery_date").map(lambda d: day_hours(d) * 4)).all()
+
+
+@pytest.mark.parametrize("name", FORECASTS)
+def test_forecast_quarter_hours_lie_in_their_berlin_day(name):
+    """With the row counts above: each model-zone-day holds exactly the real quarter-hours of its Berlin day."""
+    fc = forecast_table(name)
+    assert not fc.duplicated(["model", "zone", "event_ts"]).any()
+    assert (fc["event_ts"].dt.floor("15min") == fc["event_ts"]).all()
+    assert (fc["event_ts"].dt.tz_convert("Europe/Berlin").dt.date == fc["delivery_date"]).all()
+
+
+@pytest.mark.parametrize("name", FORECASTS)
+def test_forecast_point_in_time(name):
+    """issued_ts is the DA decision (11:30 Berlin on D-1), as every arm sets it in the backtest; every input was public
+    strictly before it (TS1). inputs_available_max is the newest price publication before the decision (every arm uses
+    D-1's prices), checked against da_price. Each target price was published after the forecast was issued."""
+    fc = forecast_table(name)
+    prices = table("entsoe", "da_price.parquet")[["zone", "event_ts", "available_ts"]]
+    days = sorted(fc["delivery_date"].unique())
+    decision = {d: decision_by_hand(d) for d in days}
+    assert (fc["issued_ts"] == pd.to_datetime(fc["delivery_date"].map(decision), utc=True)).all()
+    assert (fc["inputs_available_max"] < fc["issued_ts"]).all()
+
+    newest = []
+    for zone, zp in prices.groupby("zone"):
+        pub = zp["available_ts"].drop_duplicates().sort_values(ignore_index=True)
+        newest += [(zone, d, pub.iloc[pub.searchsorted(decision[d]) - 1]) for d in days]  # last one < decision
+    newest = pd.DataFrame(newest, columns=["zone", "delivery_date", "newest"])
+    got = fc[["zone", "delivery_date", "inputs_available_max"]].merge(newest, on=["zone", "delivery_date"], how="left")
+    assert (got["inputs_available_max"] == got["newest"]).all()
+
+    target = fc[["zone", "event_ts", "issued_ts"]].merge(prices, on=["zone", "event_ts"], how="left",
+                                                          validate="many_to_one")
+    assert target["available_ts"].notna().all()  # every forecast quarter-hour has a price to be scored on
+    assert (target["available_ts"] > target["issued_ts"]).all()
+
+
+@pytest.mark.parametrize("name", [pytest.param(n, marks=A3_BELOW_FLOOR) if n == "a3_validation" else n
+                                  for n in FORECASTS])
+def test_forecast_quantiles_within_sdac_price_limits(name):
+    """No quantile outside the harmonised SDAC clearing limits of its delivery day: the price cannot land there."""
+    fc = forecast_table(name)
+    limits = fc["delivery_date"].map({d: entsoe.price_limits(d) for d in fc["delivery_date"].unique()})
+    assert fc[QUANTILES].ge(limits.str[0], axis=0).all().all()
+    assert fc[QUANTILES].le(limits.str[1], axis=0).all().all()
+
+
+def test_forecast_tables_line_up_for_scoring():
+    """Every model of every arm forecasts the same (zone, quarter-hour) keys, so scoring on common days loses no day
+    for want of a forecast; no model name appears in two tables."""
+    found = [n for n in FORECASTS if (DATA / "forecasts" / f"{n}.parquet").exists()]
+    if len(found) < 2:
+        pytest.skip("fewer than two local forecast tables")
+    ref, owner = None, {}
+    for name in found:
+        fc = pd.read_parquet(DATA / "forecasts" / f"{name}.parquet", columns=["model", "zone", "event_ts"])
+        for model, g in fc.groupby("model"):
+            assert model not in owner, (model, owner.get(model), name)
+            owner[model] = name
+            keys = g[["zone", "event_ts"]].sort_values(["zone", "event_ts"], ignore_index=True)
+            ref = keys if ref is None else ref
+            assert keys.equals(ref), (name, model)
+
+
+def test_a1_lear_points_contract():
+    """a1_lear_points: the two LEAR point forecasts (one per calibration window) per zone, day and Berlin clock slot,
+    the inputs of A1's QRA. They run from the first LEAR refit (QRA_WINDOW days before validation, so the first QRA
+    has its calibration window) to the end of validation, every day, both windows; never the test window."""
+    pts = table("forecasts", "a1_lear_points.parquet")
+    lear = [f"lear_{w}" for w in a1.WINDOWS]
+    assert list(pts.columns) == ["zone", "delivery_date", "slot", *lear]
+    assert pd.api.types.is_string_dtype(pts["zone"]) and pd.api.types.is_integer_dtype(pts["slot"])
+    assert all(type(d) is date for d in pts["delivery_date"].unique())
+    assert (pts[lear].dtypes == "float64").all() and np.isfinite(pts[lear].to_numpy()).all()
+    days = scoring.days_between(a1.anchors(scoring.days_between(*scoring.VALIDATION))[0][0], scoring.VALIDATION[1])
+    assert days[0] <= scoring.VALIDATION[0] - timedelta(days=a1.QRA_WINDOW)
+    assert not pts["delivery_date"].between(*scoring.TEST).any()
+    assert set(pts["zone"]) == set(entsoe.ZONES)
+    assert not pts.duplicated(["zone", "delivery_date", "slot"]).any() and pts["slot"].between(0, 95).all()
+    n = pts.groupby(["zone", "delivery_date"]).size()
+    assert len(n) == len(entsoe.ZONES) * len(days) and set(n.index.get_level_values("delivery_date")) == set(days)
+    assert n.eq(96).all()  # the 96-slot clock, also on DST days (as in slot_matrix)
+    limits = pts["delivery_date"].map({d: entsoe.price_limits(d) for d in pts["delivery_date"].unique()})
+    assert pts[lear].ge(limits.str[0], axis=0).all().all() and pts[lear].le(limits.str[1], axis=0).all().all()
 
 
 # ---------------------------------------------------------------- feature panel (no weather)
