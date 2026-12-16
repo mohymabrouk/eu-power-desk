@@ -7,7 +7,7 @@ Research project: point-in-time EU power data, day-ahead price forecasts and bat
 ```powershell
 uv sync                                   # create .venv from uv.lock
 copy .env.example .env                    # then fill in the keys
-uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf, calendars, zones, weather, features, a0, a1, a2, a3, a4, recal, battery, stochastic, website
+uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf, calendars, zones, weather, features, a0, a1, a2, a3, a4, recal, battery, stochastic, final_test, website
 uv run pytest                             # logic tests; data contracts run only where data/ exists
 ```
 
@@ -25,6 +25,9 @@ past errors gives 50 weighted day-ahead paths, a first program sets the FCR offe
 day-ahead bid curves at 11:30. It runs next to the deterministic arms on the same forecasts, with two variants:
 independent quarter-hours, and no FCR. Orders the battery cannot deliver at the realised prices are curtailed at an
 imbalance cost. Finished days are kept, so a rerun only solves what is missing.
+
+`final_test` is the one run on the locked test window. It refuses to start until the pre-registration is stamped, the code
+matches its hashes and every arm exists. `--rehearse` runs the same code on validation days.
 
 `website` builds a self-contained results page (`data/site/index.html`) from the aggregated score tables; it holds no prices
 or FCR results.

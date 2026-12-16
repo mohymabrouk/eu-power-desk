@@ -5,7 +5,7 @@ from datetime import date, timedelta
 import numpy as np
 import pandas as pd
 import pytest
-from scipy import stats
+from scipy import fft, stats
 
 from conftest import write_ots
 from eu_power_desk import scoring
@@ -78,6 +78,33 @@ def test_pit_is_flat_for_a_calibrated_forecast():
     assert np.allclose(pit["observed"], pit["expected"], atol=0.006)
 
 
+# ---------------------------------------------------------------- energy score
+
+def test_energy_score_of_one_path_is_its_distance():
+    assert scoring.energy_score([[3.0, 4.0]], [1.0], [0.0, 0.0]) == pytest.approx(5)
+
+
+def test_energy_score_in_one_dimension_is_the_crps():
+    rng = np.random.default_rng(0)
+    x, w, y = np.sort(rng.normal(50, 20, 40)), rng.dirichlet(np.ones(40)), 61.3
+    grid = np.linspace(-100, 200, 600_001)  # CRPS = integral of (F(z) - 1[z >= y])^2
+    cdf = np.r_[0, np.cumsum(w)][np.searchsorted(x, grid, side="right")]
+    crps = np.sum((cdf - (grid >= y)) ** 2) * (grid[1] - grid[0])
+    assert scoring.energy_score(x[:, None], w, [y]) == pytest.approx(crps, abs=2e-3)
+
+
+def test_energy_score_prefers_the_right_dependence():
+    # same marginals, prices move together: paths that do so score better than independent ones
+    rng = np.random.default_rng(1)
+    common = rng.standard_normal((50, 1)) * np.ones(24)
+    y = rng.standard_normal((200, 1)) * np.ones(24)
+    indep, w = rng.standard_normal((50, 24)), np.full(50, 1 / 50)
+    assert np.mean([scoring.energy_score(common, w, v) for v in y]) < np.mean(
+        [scoring.energy_score(indep, w, v) for v in y])
+    with pytest.raises(ValueError, match="sum to 1"):
+        scoring.energy_score(common, w * 2, y[0])
+
+
 # ---------------------------------------------------------------- DM / GW / MDE
 
 def test_newey_west_by_hand():
@@ -141,11 +168,49 @@ def test_dm_false_alarm_rate_is_about_5_percent():
 def test_dm_over_rejects_with_autocorrelated_losses():
     # Known small-sample weakness of Newey-West HAC tests, measured 2026-12-14: with AR(1) daily loss
     # differentials (phi = 0.3, T = 151) the spec's DM flags ~8% instead of 5%; ignoring the lags would flag ~15%.
-    # Flagged for the pre-registration (option: fixed-b / EWC variance). This test pins the current behaviour.
+    # Hence the EWC variance of the main test (below). This test pins the old one's behaviour.
     d = ar1(np.random.default_rng(7), 4000, 151, 0.3)
     spec = (np.array([scoring.dm_test(x, np.zeros_like(x))["p_two_sided"] for x in d]) < 0.05).mean()
     no_lags = (np.array([scoring.dm_test(x, np.zeros_like(x), lag=0)["p_two_sided"] for x in d]) < 0.05).mean()
     assert 0.06 < spec < 0.10 and no_lags > 0.12
+
+
+def test_ewc_variance_is_the_mean_square_of_the_first_dct_coefficients():
+    x = np.random.default_rng(2).gamma(3, 2, 151)
+    dct = fft.dct(x, type=2, norm="ortho")  # coefficient 0 is the mean
+    assert scoring.ewc_variance(x, 11) == pytest.approx(np.mean(dct[1:12] ** 2))
+    assert [scoring.ewc_terms(T) for T in (275, 151, 30, 2)] == [16, 11, 3, 1]
+
+
+def test_ewc_test_by_hand():
+    # x = 1, 2, 3, 4: one cosine term, sqrt(2/4) (3 cos(pi/8) + cos(3 pi/8)) in size; t = mean / sqrt(variance / 4)
+    x = np.array([1.0, 2.0, 3.0, 4.0])
+    variance = 0.5 * (3 * np.cos(np.pi / 8) + np.cos(3 * np.pi / 8)) ** 2
+    t = scoring.ewc_test(x, np.zeros(4))
+    assert t["nu"] == 1 and t["stat"] == pytest.approx(2.5 / np.sqrt(variance / 4))
+    assert t["p_b_better"] == pytest.approx(0.5 - np.arctan(t["stat"]) / np.pi)  # t(1) is the Cauchy distribution
+    assert t["p_two_sided"] == pytest.approx(2 * t["p_b_better"])
+    assert scoring.ewc_test(np.zeros(4), x)["stat"] == pytest.approx(-t["stat"])
+    assert np.isnan(scoring.ewc_test(x + 0.1, x)["p_b_better"])  # a constant difference has no variance
+    with pytest.raises(ValueError, match="NaN"):
+        scoring.ewc_test([1, np.nan, 2], [0, 0, 0])
+
+
+@pytest.mark.parametrize("T", [275, 151])
+def test_main_test_keeps_5_percent_where_newey_west_does_not(T):
+    # One-sided 5% tests of equal forecasts with AR(1) daily differences (phi 0.5): simulated with 40,000 draws
+    # 5.2-5.3% for the main test, 7.9-8.4% for Newey-West + HLN (table in scoring.py).
+    d = ar1(np.random.default_rng(11), 4000, T, 0.5)
+    main, nw = (np.mean([f(x, np.zeros(T))["p_b_better"] < 0.05 for x in d])
+                for f in (scoring.ewc_test, scoring.dm_test))
+    assert 0.042 < main < 0.062 and nw > 0.068
+
+
+def test_main_test_gives_up_little_power():
+    rng, T = np.random.default_rng(12), 275
+    d = ar1(rng, 2000, T, 0.0) + 2.486 / np.sqrt(T)  # 80% power for a test that knows the variance
+    power = np.mean([scoring.ewc_test(x, np.zeros(T))["p_b_better"] < 0.05 for x in d])
+    assert 0.74 < power < 0.81
 
 
 def test_dm_detects_a_real_difference():
@@ -160,11 +225,15 @@ def test_gw_false_alarm_rate_is_about_5_percent():
     assert 0.03 < (p < 0.05).mean() < 0.075
 
 
-def test_mde_formula():
-    x = np.random.default_rng(3).standard_normal(151)
-    expected = (stats.norm.ppf(0.975) + stats.norm.ppf(0.8)) * np.sqrt(scoring.nw_variance(x, 4) / 151)
-    assert scoring.mde(x, np.zeros_like(x)) == pytest.approx(expected)
-    assert stats.norm.ppf(0.975) + stats.norm.ppf(0.8) == pytest.approx(2.80, abs=0.01)
+def test_mde_is_found_80_percent_of_the_time():
+    rng, T = np.random.default_rng(3), 151
+    x = ar1(rng, 1, T, 0.3)[0]
+    expected = (stats.t.ppf(0.975, 11) + stats.t.ppf(0.8, 11)) * np.sqrt(scoring.ewc_variance(x, 11) / T)
+    assert scoring.mde(x, np.zeros(T)) == pytest.approx(expected)
+    assert stats.t.ppf(0.975, 11) + stats.t.ppf(0.8, 11) == pytest.approx(3.08, abs=0.01)
+    effect = 3.08 * (1 / 0.7) / np.sqrt(T)  # the MDE with the true long-run standard deviation, 1 / (1 - phi)
+    found = [scoring.ewc_test(v + effect, np.zeros(T))["p_two_sided"] < 0.05 for v in ar1(rng, 2000, T, 0.3)]
+    assert 0.77 < np.mean(found) < 0.85
 
 
 def test_block_bootstrap_ci():
@@ -179,13 +248,12 @@ def test_block_bootstrap_ci():
 # ---------------------------------------------------------------- tables and the test lock
 
 def test_test_window_is_locked(monkeypatch, tmp_path):
+    prereg = tmp_path / "v1.yaml"  # not the real one: these tests must also pass after its stamp
+    prereg.write_text("status: FROZEN\n", encoding="utf-8")
+    monkeypatch.setattr(scoring, "PREREG", prereg)
     scoring.assert_test_locked([date(2025, 10, 1), date(2026, 2, 28), date(2026, 12, 15)])  # validation, live
     with pytest.raises(RuntimeError, match="pre-registration"):
         scoring.assert_test_locked([date(2026, 2, 28), date(2026, 3, 1)])
-
-    prereg = tmp_path / "v1.yaml"
-    prereg.write_text("status: FROZEN\n", encoding="utf-8")
-    monkeypatch.setattr(scoring, "PREREG", prereg)
     with pytest.raises(RuntimeError, match="missing"):  # no proof at all
         scoring.assert_test_locked([date(2026, 3, 1)])
     (tmp_path / "v1.yaml.ots").write_bytes(b"not a proof")
@@ -234,7 +302,8 @@ def test_incomplete_actual_day_is_dropped():
     assert set(res["dropped"]["delivery_date"]) == {days[0], days[5]}
 
 
-def test_score_refuses_test_window():
+def test_score_refuses_test_window(monkeypatch, tmp_path):
+    monkeypatch.setattr(scoring, "PREREG", tmp_path / "v1.yaml")  # no proof
     fc, actual, _ = synthetic_case()
     fc = fc.assign(delivery_date=fc["delivery_date"] + timedelta(days=150))
     with pytest.raises(RuntimeError, match="pre-registration"):
@@ -247,7 +316,60 @@ def test_holm_matches_the_textbook_steps():
     np.testing.assert_allclose(scoring.holm([0.5, 0.9]), [1.0, 1.0])  # capped at 1
 
 
-def test_compare_is_dm_per_zone_plus_one_pooled_test():
+def test_benjamini_hochberg_matches_the_textbook_steps():
+    # sorted 0.005, 0.01, 0.03, 0.04 -> x4/1, x4/2, x4/3, x4/4 = 0.02, 0.02, 0.04, 0.04
+    np.testing.assert_allclose(scoring.benjamini_hochberg([0.01, 0.04, 0.03, 0.005]), [0.02, 0.04, 0.04, 0.02])
+    np.testing.assert_allclose(scoring.benjamini_hochberg([0.01, np.nan]), [0.02, np.nan])  # still two tests
+
+
+def mcs_by_hand(x, block, reps, seed):
+    """The elimination written out with loops, for the test below."""
+    T, names, p, out = len(x), list(range(x.shape[1])), 0.0, {}
+    means = np.array([x[i].mean(axis=0) for i in scoring.block_indices(T, block, reps, seed)])
+    while len(names) > 1:
+        t, sims = {}, np.zeros(reps)
+        for i in names:
+            for j in names:
+                if i != j:
+                    b = means[:, i] - means[:, j]
+                    sd = b.std()
+                    t[i, j] = (x[:, i].mean() - x[:, j].mean()) / sd
+                    sims = np.maximum(sims, np.abs(b - b.mean()) / sd)
+        p = max(p, np.mean(sims >= max(abs(v) for v in t.values())))
+        worst = max(t, key=t.get)[0]
+        out[worst] = p
+        names.remove(worst)
+    return out | {names[0]: 1.0}
+
+
+def test_model_confidence_set_matches_the_loops_and_drops_the_worse_models():
+    rng = np.random.default_rng(5)
+    day = rng.gamma(4, 3, 151)  # hard and easy days are shared by the models
+    x = day[:, None] + rng.normal(0, 1, (151, 5)) + [0.0, 0.05, 0.0, 0.6, 3.0]
+    got = scoring.model_confidence_set(pd.DataFrame(x, columns=list("ABCDE")), reps=500, seed=3).set_index("model")
+    for i, p in mcs_by_hand(x, 7, 500, 3).items():
+        assert got.loc["ABCDE"[i], "p_mcs"] == pytest.approx(p)
+    assert got["in_set"].to_dict() == {"A": True, "B": True, "C": True, "D": False, "E": False}
+    assert got.index[-1] == "E" and got["p_mcs"].iloc[0] == 1 and got["p_mcs"].is_monotonic_decreasing
+
+
+def test_model_confidence_set_keeps_equal_models_90_percent_of_the_time():
+    rng = np.random.default_rng(6)
+    kept = [scoring.model_confidence_set(pd.DataFrame(rng.normal(size=(275, 4))), reps=400)["in_set"].all()
+            for _ in range(400)]
+    assert 0.84 < np.mean(kept) < 0.94
+
+
+def test_model_confidence_set_edge_cases():
+    x = pd.DataFrame({"A": np.arange(30.0), "B": np.arange(30.0)})  # identical models: both stay
+    assert scoring.model_confidence_set(x, reps=100)["in_set"].all()
+    with pytest.raises(ValueError, match="too few"):
+        scoring.model_confidence_set(x.head(10))
+    with pytest.raises(ValueError, match="NaN"):
+        scoring.model_confidence_set(x.where(x > 0))
+
+
+def test_compare_is_the_main_test_per_zone_plus_one_pooled_test():
     rng = np.random.default_rng(0)
     days = scoring.days_between(date(2025, 10, 1), date(2025, 12, 31))
     rows = []
@@ -258,7 +380,10 @@ def test_compare_is_dm_per_zone_plus_one_pooled_test():
     daily = pd.DataFrame(rows, columns=["model", "zone", "delivery_date", "loss"])
     out = scoring.compare(daily, "NEW", "REF").set_index("zone")
     wide = daily.pivot_table(index=["zone", "delivery_date"], columns="model", values="loss")
-    assert out.loc["A", "p_better"] == scoring.dm_test(wide.loc["A", "REF"], wide.loc["A", "NEW"])["p_b_better"]
+    a, b = wide.loc["A", "REF"], wide.loc["A", "NEW"]
+    assert out.loc["A", "p_better"] == scoring.ewc_test(a, b)["p_b_better"]
+    assert out.loc["A", "p_better_nw"] == scoring.dm_test(a, b)["p_b_better"]
+    np.testing.assert_allclose(out.loc[["A", "B"], "p_holm"], scoring.holm(out.loc[["A", "B"], "p_better"]))
     assert out.loc["A", "p_holm"] < 0.001 and out.loc["B", "p_holm"] > 0.05
     pooled = wide.groupby("delivery_date").mean()
     assert np.isclose(out.loc["POOLED", "skill"], 1 - pooled["NEW"].sum() / pooled["REF"].sum())

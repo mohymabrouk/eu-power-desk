@@ -2,3 +2,5 @@
 prereg/** -text
 # Shell scripts run on Linux: always LF.
 *.sh text eol=lf
+# The final results are stamped too: their bytes must be the same on every clone.
+results/** -text
