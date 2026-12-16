@@ -1,0 +1,14 @@
+# The 00z ECMWF run is in the bucket around 07:34 UTC (08:34 Berlin in winter, 09:34 in summer), sometimes later. The job does
+# nothing once tomorrow's weather forecast is issued. No Persistent: after a reboot the next attempt is at most 10 min away.
+[Unit]
+Description=eu_power_desk weather forecast: every 10 min 08:40-11:20 Berlin until tomorrow's is issued
+
+[Timer]
+OnCalendar=*-*-* 08:40,50:00 Europe/Berlin
+OnCalendar=*-*-* 09,10:00,10,20,30,40,50:00 Europe/Berlin
+OnCalendar=*-*-* 11:00,10,20:00 Europe/Berlin
+AccuracySec=1s
+Unit=eu-wx@forecast-wx.service
+
+[Install]
+WantedBy=timers.target

@@ -404,11 +404,12 @@ def test_live_prices_agree_with_backfill_and_were_seen_after_publication():
     assert len(both) and np.allclose(both["price_eur_mwh"], both["price_eur_mwh_back"])
 
 
-def test_live_decision_log_matches_files_and_tokens():
+@pytest.mark.parametrize("name", ["decision_log.csv", "decision_log_wx.csv"])
+def test_live_decision_log_matches_files_and_tokens(name):
     from eu_power_desk import daily, stamp
-    if not (DATA / "live" / "decision_log.csv").exists():
-        pytest.skip("no local data: decision_log.csv")
-    dl = daily.read_log()
+    if not (DATA / "live" / name).exists():
+        pytest.skip(f"no local data: {name}")
+    dl = daily.read_log(name)
     for _, r in dl.iterrows():
         path = DATA / "live" / r["file"]
         assert stamp.sha256_file(path) == r["sha256"]

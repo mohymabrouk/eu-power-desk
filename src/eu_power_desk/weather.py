@@ -252,33 +252,36 @@ def run_paths(root: Path, run_date: date, cycle: int) -> tuple[Path, Path]:
     return root / "nwp_grid" / part / "grid.parquet", root / "raw" / "ecmwf" / "manifest" / part / "manifest.parquet"
 
 
+def run_info(root: Path, delivery: date, stage: str) -> dict:
+    """The run a decision stage uses for a delivery day, as ecmwf.py left it on disk: steps, decision and the
+    manifest-based status. complete = every message of every step is there and passed its checks."""
+    _, rd, cycle, steps, dec = next(r for r in stage_runs(delivery) if r[0] == stage)
+    row = {"stage": stage, "delivery_date": delivery, "run_date": rd, "cycle": cycle, "steps": steps,
+           "issue_ts": pd.Timestamp(datetime(rd.year, rd.month, rd.day, cycle), tz="UTC"),
+           "decision_ts": pd.Timestamp(dec), "available_ts": pd.NaT, "ingested_ts": pd.NaT,
+           "complete": False, "problem": "no manifest"}
+    gp, mp = run_paths(root, rd, cycle)
+    if gp.exists() and mp.exists():
+        man = pd.read_parquet(mp, columns=["param", "step", "issue_ts", "publisher_ts", "all_checks_ok",
+                                           "ingested_ts"])
+        ok = (len(man) == len(PARAMS) * len(steps) and bool(man["all_checks_ok"].all())
+              and sorted(set(man["step"])) == steps and set(man["param"]) == set(PARAMS)
+              and (man["issue_ts"] == row["issue_ts"]).all())
+        row.update(available_ts=man["publisher_ts"].max(), ingested_ts=man["ingested_ts"].max(), complete=ok,
+                   problem="" if ok else f"{len(man)} of {len(PARAMS) * len(steps)} messages, missing steps "
+                                         f"{[s for s in steps if s not in set(man['step'])]}, "
+                                         f"failed checks {int((~man['all_checks_ok']).sum())}")
+    return row
+
+
 def discover(root: Path) -> pd.DataFrame:
-    """Every run folder ecmwf.py wrote, with its stage, delivery day, steps, decision and manifest-based status."""
+    """Every run folder ecmwf.py wrote that a decision stage uses (run_info of each)."""
     rows = []
     for gp in sorted((root / "nwp_grid").glob("run_date=*/cycle=*/grid.parquet")):
         rd = datetime.strptime(gp.parent.parent.name.split("=")[1], "%Y%m%d").date()
         cycle = int(gp.parent.name.split("=")[1][:2])
-        match = [(st, d, steps, dec) for d in (rd + timedelta(days=1), rd + timedelta(days=2))
-                 for st, r, c, steps, dec in stage_runs(d) if (r, c) == (rd, cycle)]
-        if not match:
-            continue
-        stage, delivery, steps, dec = match[0]
-        row = {"stage": stage, "delivery_date": delivery, "run_date": rd, "cycle": cycle, "steps": steps,
-               "issue_ts": pd.Timestamp(datetime(rd.year, rd.month, rd.day, cycle), tz="UTC"),
-               "decision_ts": pd.Timestamp(dec), "available_ts": pd.NaT, "ingested_ts": pd.NaT,
-               "complete": False, "problem": "no manifest"}
-        mp = run_paths(root, rd, cycle)[1]
-        if mp.exists():
-            man = pd.read_parquet(mp, columns=["param", "step", "issue_ts", "publisher_ts", "all_checks_ok",
-                                               "ingested_ts"])
-            ok = (len(man) == len(PARAMS) * len(steps) and bool(man["all_checks_ok"].all())
-                  and sorted(set(man["step"])) == steps and set(man["param"]) == set(PARAMS)
-                  and (man["issue_ts"] == row["issue_ts"]).all())
-            row.update(available_ts=man["publisher_ts"].max(), ingested_ts=man["ingested_ts"].max(), complete=ok,
-                       problem="" if ok else f"{len(man)} of {len(PARAMS) * len(steps)} messages, missing steps "
-                                             f"{[s for s in steps if s not in set(man['step'])]}, "
-                                             f"failed checks {int((~man['all_checks_ok']).sum())}")
-        rows.append(row)
+        rows += [run_info(root, d, st) for d in (rd + timedelta(days=1), rd + timedelta(days=2))
+                 for st, r, c, _, _ in stage_runs(d) if (r, c) == (rd, cycle)]
     cols = ["stage", "delivery_date", "run_date", "cycle", "steps", "issue_ts", "decision_ts", "available_ts",
             "ingested_ts", "complete", "problem"]
     return pd.DataFrame(rows, columns=cols)
@@ -320,6 +323,24 @@ def slots_table(native: pd.DataFrame) -> pd.DataFrame:
     if not frames:
         return pd.DataFrame(columns=cols)
     return pd.concat(frames, ignore_index=True)[cols].sort_values(["stage", "zone", "event_ts"], ignore_index=True)
+
+
+def stored_slots(root: Path, runs: list[dict]) -> tuple[pd.DataFrame, str]:
+    """(slot table, pca_id) of these complete runs (run_info dicts), scored with the PCA stored in pca.parquet.
+
+    For the live job: never fits a PCA, reads only these runs and writes nothing. A run whose grid misses a mask
+    point is left out. Same values as build()'s table for the same PCA."""
+    pts = load_mask(root / "zones" / "grid_mask.parquet")
+    pca = pd.read_parquet(root / "weather" / "pca.parquet")
+    arrays, pca_id = pca_arrays(pca, pts), pca["pca_id"].iloc[0]
+    if arrays is None:
+        raise RuntimeError("pca.parquet does not match the zone grid mask")
+    zones, native = list(zone_slices(pts)), []
+    for r in pd.DataFrame(runs).itertuples():
+        derived = read_derived(root, r, pts)
+        if derived is not None:
+            native.append(native_frame(r, zone_values(derived, pts, arrays), zones, pca_id))
+    return slots_table(pd.concat(native, ignore_index=True) if native else pd.DataFrame(columns=["run_date", "cycle"])), pca_id
 
 
 # ---------------------------------------------------------------- build

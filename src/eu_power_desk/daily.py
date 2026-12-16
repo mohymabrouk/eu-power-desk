@@ -14,6 +14,14 @@ Jobs and their times (Berlin wall clock, systemd timers in deploy/systemd/; D = 
                            (on-time record, latest token, CRPS, and what the store holds for D)
 The timers serialise the jobs with one lock file, so two jobs never write the live store at once.
 
+Weather forecast, next to the one above and independent of it (live_weather.py; own lock, own decision log):
+  fit-wx       08:07           fetch the ECMWF runs still missing, train the month's A2_WX models if there are none yet
+  forecast-wx  08:40 .. 11:20  every 10 min: A2_WX and its recalibrated version A2_WX_CAL for D, as soon as the 00z
+                               run of D-1 is complete in the bucket; does nothing once D is issued on time. No run, no
+                               weather forecast: the 14:22 forecast stands
+  seed-wx      once, by hand   A2_WX's earlier out-of-sample forecasts, which the recalibration learns from
+These jobs only read the live store; they write forecast_wx_*.csv files and decision_log_wx.csv.
+
 Point-in-time: live rows get available_ts = the time this machine first saw the value (pit_quality live_logged),
 so a value fetched late is honestly late. Each fetch keeps its raw response under data/raw/entsoe_live/.
 A forecast counts only with a verified RFC 3161 token dated before 11:30 on D-1 (decision_log.csv).
@@ -23,7 +31,7 @@ Alerts and the daily heartbeat go to Telegram (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT
 A heartbeat that reached Telegram is recorded in data/logs/last_heartbeat.txt; on the server, deploy/alert.sh
 alerts at 16:00 if it is missing and whenever a job's unit fails (even before Python starts).
 Run: uv run python -m eu_power_desk.daily JOB [--day YYYY-MM-DD]
-(forecast defaults to the first day whose 11:30 decision is still ahead; the other jobs to tomorrow)
+(forecast, fit-wx and seed-wx default to the first day whose 11:30 decision is still ahead; the others to tomorrow)
 """
 
 from __future__ import annotations
@@ -58,6 +66,8 @@ PRICE_ALERT_FROM = (14, 0)  # Berlin; before this, missing prices for D are norm
 FCR_BLOCKS = 6
 HISTORY_DAYS = 70  # A0 needs D-7 plus 28 days of errors at lag 7 (35 days); the rest is slack
 CHRONOS_DAYS = a3.CONTEXT // 96 + 2  # Chronos-2's context: 8192 quarter-hours = 85.3 days
+WX_MODEL = "A2_WX"  # + "_CAL" recalibrated: the weather forecast (live_weather.py)
+WX_ALERT_FROM = (11, 0)  # Berlin; before this, an ECMWF run that is not complete yet is normal
 _pipeline = None
 
 
@@ -220,8 +230,8 @@ def fcr_job(d: date, log) -> list[str]:
     return [] if n == FCR_BLOCKS else [f"fcr: {d} has {n}/{FCR_BLOCKS} German blocks"]
 
 
-def read_log() -> pd.DataFrame:
-    path = LIVE / "decision_log.csv"
+def read_log(name: str = "decision_log.csv") -> pd.DataFrame:
+    path = LIVE / name
     if not path.exists():
         return pd.DataFrame(columns=["delivery_date", "on_time", "file", "zones_complete", "created_ts"])
     dl = pd.read_csv(path, parse_dates=["first_gen_time", "deadline", "created_ts"])
@@ -244,9 +254,57 @@ def append_csv(path: Path, rows: pd.DataFrame) -> None:
     tmp.replace(path)
 
 
+def issued(d: date, log_name: str) -> bool:
+    """True if this decision log has an on-time forecast for d that covers every zone."""
+    done = best_on_time(read_log(log_name))
+    return bool(((done["delivery_date"] == d) & (done["zones_complete"] >= len(entsoe.ZONES))).any())
+
+
+def issue(fc: pd.DataFrame, d: date, name: str, need: list[str], skipped: int, log_name: str, log,
+          extra: dict | None = None) -> list[str]:
+    """Write a forecast file, stamp it and append its row (plus `extra` columns) to a decision log. Returns alerts.
+
+    A zone is complete when it has every model in `need`."""
+    deadline = decision_ts(d)
+    if (fc["inputs_available_max"] >= deadline).any():
+        raise LeakageError(f"{name} {d} used an input published after the decision time")
+    created = now_utc()
+    path = LIVE / "forecasts" / str(d) / f"{name.replace('-', '_')}_{d}_{created:%Y%m%dT%H%M%SZ}.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out = fc.assign(**{c: fc[c].map(lambda t: t.isoformat()) for c in ("event_ts", "issued_ts", "inputs_available_max")})
+    out.to_csv(path, index=False, float_format="%.4f", lineterminator="\n")
+    s = stamp.stamp(path, log=log)
+    first = s["first_gen_time"]
+    margin = (deadline - pd.Timestamp(first)).total_seconds() if first is not None else None
+    zones = fc[fc["model"].isin(need)].groupby("zone")["model"].nunique()
+    complete = int((zones == len(need)).sum())
+    row = {
+        "delivery_date": str(d), "stage": "DA", "models": "+".join(sorted(fc["model"].unique())), "file": path.relative_to(LIVE).as_posix(),
+        "sha256": s["sha256"], "rows": len(fc), "zones_complete": complete, "skipped": skipped,
+        "first_gen_time": first.isoformat() if first else "", "deadline": deadline.isoformat(),
+        "margin_s": margin if margin is not None else "", "on_time": bool(margin is not None and margin > 0),
+        "tsa_ok": "+".join(s["tsa_ok"]), "tsa_failed": "+".join(s["tsa_failed"]), "ots_calendars": s["ots_calendars"],
+        "inputs_available_max": fc["inputs_available_max"].max().isoformat() if len(fc) else "",
+        "created_ts": created.isoformat(), **(extra or {}),
+    }
+    append_csv(LIVE / log_name, pd.DataFrame([row]))
+    log.info("REPORT %s %s: %s", name, d, row)
+    alerts = []
+    if not row["on_time"]:
+        alerts.append(f"{name} {d}: MISSED, no verified token before {deadline.tz_convert(BERLIN):%H:%M} Berlin "
+                      f"(tokens: {s['tsa_ok'] or 'none'}; failed: {s['tsa_failed']})")
+    elif margin < MIN_MARGIN_S:
+        alerts.append(f"{name} {d}: on time but only {margin:.0f} s before the deadline")
+    if complete < len(entsoe.ZONES):
+        alerts.append(f"{name} {d}: {complete}/{len(entsoe.ZONES)} zones complete "
+                      f"({skipped} model-zone forecasts skipped)")
+    if s["ots_calendars"] < 2:
+        alerts.append(f"{name} {d}: OpenTimestamps accepted by {s['ots_calendars']} calendars")
+    return alerts
+
+
 def forecast_job(d: date, log, fetch: bool = True) -> list[str]:
-    done = best_on_time(read_log())
-    if ((done["delivery_date"] == d) & (done["zones_complete"] >= len(entsoe.ZONES))).any():
+    if issued(d, "decision_log.csv"):
         log.info("forecast %s: already issued on time for every zone, nothing to do", d)
         return []
     if fetch:  # pick up yesterday's prices if the 13:17 job missed them (they count as seen now)
@@ -266,40 +324,118 @@ def forecast_job(d: date, log, fetch: bool = True) -> list[str]:
     except Exception as e:
         log.error("forecast %s: %s failed:\n%s", d, CHRONOS, redact(traceback.format_exc()))
         alerts.append(f"forecast {d}: {CHRONOS} failed ({redact(f'{type(e).__name__}: {e}')[:200]}); baselines only")
-    if (fc["inputs_available_max"] >= deadline).any():
-        raise LeakageError(f"forecast {d} used a price published after the decision time")
-    created = now_utc()
-    path = LIVE / "forecasts" / str(d) / f"forecast_{d}_{created:%Y%m%dT%H%M%SZ}.csv"
+    return alerts + issue(fc, d, "forecast", ALL_MODELS, len(skipped), "decision_log.csv", log)
+
+
+# The weather jobs import live_weather themselves: a problem in it, LightGBM or recal.py cannot stop the other jobs.
+
+def first_time(text: str) -> bool:
+    """forecast-wx tries every 10 minutes: each problem is reported once (the texts name the day or run they mean)."""
+    path, text = LIVE / "wx_alerts.txt", " ".join(text.split())
+    if path.exists() and text in path.read_text(encoding="utf-8").splitlines():
+        return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    out = fc.assign(**{c: fc[c].map(lambda t: t.isoformat()) for c in ("event_ts", "issued_ts", "inputs_available_max")})
-    out.to_csv(path, index=False, float_format="%.4f", lineterminator="\n")
-    s = stamp.stamp(path, log=log)
-    first = s["first_gen_time"]
-    margin = (deadline - pd.Timestamp(first)).total_seconds() if first is not None else None
-    zones = fc.groupby("zone")["model"].nunique()
-    complete = int((zones == len(ALL_MODELS)).sum())
-    row = {
-        "delivery_date": str(d), "stage": "DA", "models": "+".join(sorted(fc["model"].unique())), "file": path.relative_to(LIVE).as_posix(),
-        "sha256": s["sha256"], "rows": len(fc), "zones_complete": complete, "skipped": len(skipped),
-        "first_gen_time": first.isoformat() if first else "", "deadline": deadline.isoformat(),
-        "margin_s": margin if margin is not None else "", "on_time": bool(margin is not None and margin > 0),
-        "tsa_ok": "+".join(s["tsa_ok"]), "tsa_failed": "+".join(s["tsa_failed"]), "ots_calendars": s["ots_calendars"],
-        "inputs_available_max": fc["inputs_available_max"].max().isoformat() if len(fc) else "",
-        "created_ts": created.isoformat(),
-    }
-    append_csv(LIVE / "decision_log.csv", pd.DataFrame([row]))
-    log.info("REPORT forecast %s: %s", d, row)
-    if not row["on_time"]:
-        alerts.append(f"forecast {d}: MISSED, no verified token before {deadline.tz_convert(BERLIN):%H:%M} Berlin "
-                      f"(tokens: {s['tsa_ok'] or 'none'}; failed: {s['tsa_failed']})")
-    elif margin < MIN_MARGIN_S:
-        alerts.append(f"forecast {d}: on time but only {margin:.0f} s before the deadline")
-    if complete < len(entsoe.ZONES):
-        alerts.append(f"forecast {d}: {complete}/{len(entsoe.ZONES)} zones complete "
-                      f"({len(skipped)} model-zone forecasts skipped)")
-    if s["ots_calendars"] < 2:
-        alerts.append(f"forecast {d}: OpenTimestamps accepted by {s['ots_calendars']} calendars")
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(text + "\n")
+    return True
+
+
+def wx_history(before: date) -> pd.DataFrame:
+    """Raw A2_WX forecasts of days before `before`: the seed file, then the stamped live files (these win)."""
+    seed = LIVE / "wx_history_seed.parquet"
+    files = best_on_time(read_log("decision_log_wx.csv"))["file"].tail(100)  # recal.WINDOW is 91
+    parts = [pd.read_parquet(seed)] if seed.exists() else []
+    parts += [fc[fc["model"] == WX_MODEL] for fc in (read_forecast(LIVE / f) for f in files)]
+    if not parts:
+        raise RuntimeError("no calibration history: run seed-wx once")
+    df = pd.concat(parts, ignore_index=True).drop_duplicates(["zone", "event_ts"], keep="last")
+    return df[df["delivery_date"] < before]
+
+
+def seed_wx_job(d: date, log) -> list[str]:
+    """Once: the calibration history before the first live day d. The end of A2_WX's validation forecasts, and the
+    days from live_weather.LIVE_FROM to d-1 forecast afterwards. Marked in `origin`, never in a decision log."""
+    from . import live_weather as lw, recal
+
+    path = LIVE / "wx_history_seed.parquet"
+    if path.exists():
+        log.info("seed-wx: %s exists, nothing to do (delete it to build it again)", path.name)
+        return []
+    alerts = [f"seed-wx: run missing, {x}" for x in lw.catch_up(d - timedelta(days=1), log)]
+    val = pd.read_parquet(lw.VALIDATION_FC, filters=[("model", "==", WX_MODEL)])
+    val = val[val["delivery_date"] > val["delivery_date"].max() - timedelta(days=lw.SEED_DAYS)]
+    back = lw.backfill(asof_prices(decision_ts(d)), d - timedelta(days=1))
+    out = pd.concat([val.assign(origin="validation"), back.assign(origin="backfill")], ignore_index=True)
+    write_parquet(out, path)
+    n = out.groupby("zone")["delivery_date"].nunique().reindex(list(entsoe.ZONES), fill_value=0)
+    alerts += [f"seed-wx: {z} has {k} history days, the calibration uses {recal.WINDOW}" for z, k in n.items()
+               if k < recal.WINDOW]
+    log.info("REPORT seed-wx: %s", out.groupby("origin")["delivery_date"].agg(["min", "max", "nunique"]).to_dict("index"))
     return alerts
+
+
+def fit_wx_job(d: date, log) -> list[str]:
+    """Fetch the runs the store misses, then train the month's models unless they exist."""
+    from . import live_weather as lw
+
+    alerts = [f"fit-wx: run missing, {x}" for x in lw.catch_up(d - timedelta(days=1), log)]
+    meta, more = lw.month_model(d, asof_prices(decision_ts(d)), log)
+    log.info("REPORT fit-wx: model for %s is the one of %s", d, meta and meta["refit_day"])
+    return [a for a in alerts + more if first_time(a)]
+
+
+def forecast_wx_job(d: date, log) -> list[str]:
+    """One attempt at the weather forecast for d. Errors become alerts (once each): the timer tries again."""
+    try:
+        alerts = _forecast_wx(d, log)
+    except Exception as e:
+        log.error("forecast-wx %s failed:\n%s", d, redact(traceback.format_exc()))
+        alerts = [f"forecast-wx {d}: FAILED ({redact(f'{type(e).__name__}: {e}')[:300]})"]
+    for a in alerts:
+        log.warning("forecast-wx: %s", a)
+    return [a for a in alerts if first_time(a)]
+
+
+def _forecast_wx(d: date, log) -> list[str]:
+    from . import live_weather as lw
+
+    deadline = decision_ts(d)
+    if now_utc() >= deadline:
+        log.info("forecast-wx %s: the decision time has passed, nothing to do", d)
+        return []
+    if issued(d, "decision_log_wx.csv"):
+        log.info("forecast-wx %s: already issued on time for every zone, nothing to do", d)
+        return []
+    prices = asof_prices(deadline)
+    meta, alerts = lw.month_model(d, prices, log, time_left=deadline - pd.Timestamp(now_utc()))
+    if meta is None:
+        return alerts
+    run = lw.get_run(d, "DA", log)
+    if not run["complete"]:
+        log.info("forecast-wx %s: no complete 00z run yet (%s)", d, run["problem"])
+        if (berlin_now().hour, berlin_now().minute) >= WX_ALERT_FROM:
+            alerts.append(f"forecast-wx {d}: the 00z run of {run['run_date']} is not complete ({run['problem']}); "
+                          "without it the 14:22 forecast stands")
+        return alerts
+    fc, no_d1 = lw.forecast(d, run, meta, prices)
+    if no_d1:
+        alerts.append(f"forecast-wx {d}: issued without the prices of {d - timedelta(days=1)} for {', '.join(no_d1)}")
+    zones = fc["zone"].nunique()
+    try:  # the calibration must never cost the raw forecast its on-time stamp
+        cal = lw.calibrate(fc, wx_history(d), prices)
+        if cal["zone"].nunique() < zones:
+            alerts.append(f"forecast-wx {d}: {WX_MODEL}_CAL for only {cal['zone'].nunique()}/{zones} zones")
+        fc = pd.concat([fc, cal], ignore_index=True)
+    except Exception as e:
+        log.error("forecast-wx %s: calibration failed:\n%s", d, redact(traceback.format_exc()))
+        alerts.append(f"forecast-wx {d}: {WX_MODEL}_CAL failed ({redact(f'{type(e).__name__}: {e}')[:200]}); "
+                      "raw model only")
+    if now_utc() >= deadline:
+        return alerts + [f"forecast-wx {d}: MISSED, ready only after the decision time; the 14:22 forecast stands"]
+    extra = {"pca_id": meta["pca_id"], "refit_day": meta["refit_day"],
+             "run_id": f"{run['run_date']:%Y%m%d}_{run['cycle']:02d}z", "run_published_ts": run["available_ts"].isoformat(),
+             "run_fetched_ts": run["ingested_ts"].isoformat()}
+    return alerts + issue(fc, d, "forecast-wx", [WX_MODEL], len(entsoe.ZONES) - zones, "decision_log_wx.csv", log, extra)
 
 
 def read_forecast(path: Path) -> pd.DataFrame:
@@ -310,12 +446,9 @@ def read_forecast(path: Path) -> pd.DataFrame:
     return fc
 
 
-def score_job(log, upgrade: bool = True) -> tuple[list[str], str]:
-    """Score on-time forecasts whose prices are complete. Returns (alerts, heartbeat text)."""
-    dl = read_log()
-    scores_path = LIVE / "scores.csv"
+def score_log(dl: pd.DataFrame, actual: pd.DataFrame, scores_path: Path, log) -> None:
+    """Score one decision log's on-time forecasts whose prices are complete; append to scores.csv."""
     scored = set(pd.read_csv(scores_path)["file"]) if scores_path.exists() else set()
-    actual = asof_prices()
     new = []
     todo = best_on_time(dl)
     for _, r in todo[~todo["file"].isin(scored)].iterrows():
@@ -329,36 +462,77 @@ def score_job(log, upgrade: bool = True) -> tuple[list[str], str]:
         new.append(daily.assign(file=r["file"]))
     if new:
         append_csv(scores_path, pd.concat(new, ignore_index=True))
-    alerts = []
+
+
+def score_job(log, upgrade: bool = True) -> tuple[list[str], str]:
+    """Score the forecasts of both decision logs. Returns (alerts, heartbeat text)."""
+    dl, actual, scores_path = read_log(), asof_prices(), LIVE / "scores.csv"
+    score_log(dl, actual, scores_path, log)
+    alerts, wx_line = [], ""
+    try:  # the weather forecast must never cost the main record its scores or the heartbeat
+        wx = read_log("decision_log_wx.csv")
+        score_log(wx, actual, scores_path, log)
+        wx_line = wx_heartbeat(wx, scores_path)
+    except Exception as e:
+        log.error("score: weather forecast failed:\n%s", redact(traceback.format_exc()))
+        alerts.append(f"score: weather forecast not scored ({redact(f'{type(e).__name__}: {e}')[:200]})")
     if upgrade:
-        for ots in sorted((LIVE / "forecasts").glob("*/*.csv.ots"))[-14:]:
+        for ots in sorted((LIVE / "forecasts").glob("*/*.csv.ots"))[-28:]:  # two files a day
             csv = ots.with_suffix("")
             try:
                 stamp.ots_upgrade(csv, log=log)
             except Exception as e:
                 alerts.append(f"ots upgrade {csv.name}: {redact(str(e))[:150]}")
-    return alerts, heartbeat(dl, scores_path)
+    text = heartbeat(dl, scores_path)
+    return alerts, f"{text}\n{wx_line}" if wx_line else text
+
+
+def live_record(dl: pd.DataFrame) -> tuple[date, list[date], list[date]]:
+    """(first live day, days due by now, days without an on-time forecast) of a decision log."""
+    first = min(dl["delivery_date"])
+    days = scoring.days_between(first, max(berlin_now().date() + timedelta(days=1), max(dl["delivery_date"])))
+    on_time = set(dl.loc[dl["on_time"] == True, "delivery_date"])  # noqa: E712
+    return first, days, [d for d in days if d not in on_time]
+
+
+def latest_crps(dl: pd.DataFrame, scores_path: Path) -> str:
+    """'CRPS <last scored day>, mean of zones: <model> <value>, ...' of a decision log's files; '' if none is scored."""
+    sc = pd.read_csv(scores_path) if scores_path.exists() else pd.DataFrame(columns=["file"])
+    sc = sc[sc["file"].isin(dl["file"])]
+    if sc.empty:
+        return ""
+    d = sc["delivery_date"].max()
+    mean = sc[sc["delivery_date"] == d].groupby("model")["loss"].mean()
+    return f"CRPS {d}, mean of zones: " + ", ".join(f"{m} {v:.2f}" for m, v in mean.items())
+
+
+def wx_heartbeat(dl: pd.DataFrame, scores_path: Path) -> str:
+    """One heartbeat line for the weather forecast; '' before its first day."""
+    if dl.empty:
+        return ""
+    first, days, missed = live_record(dl)
+    d = tomorrow()
+    last = best_on_time(dl).query("delivery_date == @d")
+    parts = [f"weather forecasts since {first}: {len(days) - len(missed)}/{len(days)} on time",
+             f"{d}: margin {float(last['margin_s'].iloc[0]) / 60:.0f} min, {last['zones_complete'].iloc[0]}/10 zones"
+             if len(last) else f"{d}: none on time",
+             latest_crps(dl, scores_path)]
+    return "; ".join(p for p in parts if p)
 
 
 def heartbeat(dl: pd.DataFrame, scores_path: Path) -> str:
     today = berlin_now().date()
     lines = [f"eu_power_desk heartbeat {today}"]
     if len(dl):
-        first = min(dl["delivery_date"])
-        days = scoring.days_between(first, max(today + timedelta(days=1), max(dl["delivery_date"])))
-        on_time = set(dl.loc[dl["on_time"] == True, "delivery_date"])  # noqa: E712
-        missed = [d for d in days if d not in on_time]
+        first, days, missed = live_record(dl)
         lines.append(f"live forecasts since {first}: {len(days) - len(missed)}/{len(days)} on time; "
                      f"missed in the first 14: {len([d for d in missed if d < first + timedelta(days=14)])}")
         last = dl[dl["delivery_date"] == max(dl["delivery_date"])].iloc[-1]
         if last["on_time"] == True:  # noqa: E712
             lines.append(f"{last['delivery_date']}: token {pd.Timestamp(last['first_gen_time']).tz_convert(BERLIN):%H:%M:%S} "
                          f"Berlin, margin {float(last['margin_s']) / 60:.0f} min, {last['zones_complete']}/10 zones")
-    if scores_path.exists():
-        sc = pd.read_csv(scores_path)
-        d = sc["delivery_date"].max()
-        mean = sc[sc["delivery_date"] == d].groupby("model")["loss"].mean()
-        lines.append(f"CRPS {d}, mean of zones: " + ", ".join(f"{m} {v:.2f}" for m, v in mean.items()))
+    if crps := latest_crps(dl, scores_path):
+        lines.append(crps)
     d = tomorrow()
     lines.append(f"{d} in the live store: prices {count_on(LIVE / 'price.parquet', d)}/10 zones, "
                  f"load forecasts {count_on(LIVE / 'load.parquet', d)}/10 zones, "
@@ -374,12 +548,12 @@ def mark_heartbeat() -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description="daily live jobs")
-    p.add_argument("job", choices=["prices", "load", "fcr", "forecast", "score"])
+    p.add_argument("job", choices=["prices", "load", "fcr", "forecast", "score", "fit-wx", "forecast-wx", "seed-wx"])
     p.add_argument("--day", type=date.fromisoformat, help="delivery day (default: tomorrow, Berlin)")
     p.add_argument("--no-notify", action="store_true", help="log alerts instead of sending them")
     a = p.parse_args()
     log = setup_logging("daily")
-    d = a.day or (next_forecast_day() if a.job == "forecast" else tomorrow())
+    d = a.day or (next_forecast_day() if a.job in ("forecast", "fit-wx", "seed-wx") else tomorrow())
     send = (lambda text: log.info("ALERT (not sent) %s", text)) if a.no_notify else (lambda text: notify(text, log))
     try:
         heartbeat_text = None
@@ -391,6 +565,12 @@ def main() -> None:
             alerts = fcr_job(d, log)
         elif a.job == "forecast":
             alerts = forecast_job(d, log)
+        elif a.job == "forecast-wx":
+            alerts = forecast_wx_job(d, log)
+        elif a.job == "fit-wx":
+            alerts = fit_wx_job(d, log)
+        elif a.job == "seed-wx":
+            alerts = seed_wx_job(d, log)
         else:
             alerts, heartbeat_text = score_job(log)
     except Exception as e:

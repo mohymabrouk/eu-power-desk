@@ -35,7 +35,8 @@ from .common import DATA, UTC, Fetcher, free_gb, now_utc, setup_logging, stage_r
 
 BUCKET = "ecmwf-open-data"
 GCS = f"https://storage.googleapis.com/{BUCKET}"
-META = f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o/"
+LIST = f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o"
+META = LIST + "/"
 PARAMS = ("100u", "100v", "ssrd", "2t", "10u", "10v")
 LAT_MIN, LAT_MAX, LON_MIN, LON_MAX = 41.0, 64.0, -6.0, 25.0
 EXPECTED_SHAPE = (93, 125)
@@ -53,6 +54,16 @@ def object_path(run_date: date, cycle: int, step: int, ext: str) -> str:
 def time_created(f: Fetcher, obj: str) -> pd.Timestamp:
     meta = f.get(META + quote(obj, safe="")).json()
     return pd.Timestamp(meta["timeCreated"])
+
+
+def missing_files(f: Fetcher, run_date: date, cycle: int, steps: list[int]) -> list[str]:
+    """The run's .index and .grib2 files that are not in the bucket yet. One request: a run has ~170 files and a
+    listing page holds 1000. The live job asks this before it downloads anything."""
+    prefix = object_path(run_date, cycle, steps[0], "index").rsplit("/", 1)[0] + "/"
+    items = f.get(LIST, params={"prefix": prefix, "fields": "items(name)"}).json().get("items", [])
+    have = {i["name"] for i in items}
+    return [o for s in steps for o in (object_path(run_date, cycle, s, "index"), object_path(run_date, cycle, s, "grib2"))
+            if o not in have]
 
 
 def same_field(keys: dict, param: str) -> bool:
@@ -191,6 +202,21 @@ def sanity(grid: pd.DataFrame) -> tuple[list[str], float]:
     return issues, min_flux
 
 
+def store_run(f: Fetcher, stage: str, run_date: date, cycle: int, steps: list[int], log):
+    """Fetch one run, check it, write its grid and manifest. Returns (manifest, lowest solar flux, problems).
+
+    What arrived of an incomplete run is written too, but such a run never counts as done (run_done here,
+    weather.run_info for the features), so the next call fetches it again."""
+    man, grid, problems = fetch_run(f, stage, run_date, cycle, steps, log)
+    if grid.empty:
+        return man, float("nan"), [*problems, "no data"]
+    issues, min_flux = sanity(grid)
+    man_p, grid_p = paths(run_date, cycle)
+    write_parquet(grid, grid_p)  # grid first: a run counts as done only once its manifest exists
+    write_parquet(man, man_p)
+    return man, min_flux, problems + issues
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="ECMWF IFS byte-range downloader")
     ap.add_argument("days", nargs="*", type=date.fromisoformat, help="delivery days (default: the 3 test days)")
@@ -217,15 +243,8 @@ def main() -> None:
             if free < MIN_FREE_GB:
                 stopped = f"only {free:.1f} GB free (< {MIN_FREE_GB:.0f}) before {day} {stage} run {row['run']}"
                 break
-            man, grid, problems = fetch_run(f, stage, run_date, cycle, steps, log)
-            if grid.empty:
-                problems.append("no data")
-            else:
-                issues, row["min_flux"] = sanity(grid)
-                problems += issues
-                man_p, grid_p = paths(run_date, cycle)
-                write_parquet(grid, grid_p)  # grid first: a run counts as done only once its manifest exists
-                write_parquet(man, man_p)
+            man, row["min_flux"], problems = store_run(f, stage, run_date, cycle, steps, log)
+            if len(man):
                 row["late"] = bool(man["publisher_ts"].max() >= pd.Timestamp(decision_ts))
                 row["mb"] = man["byte_length"].sum() / 1e6
             row["status"] = "problems" if problems else "ok"

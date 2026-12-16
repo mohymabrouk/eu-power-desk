@@ -1,6 +1,6 @@
 """Recalibration: widen (or narrow) a model's bands from its own past errors, known before each decision.
 
-A2_WX has the lowest CRPS but its bands are too narrow (90% band covers 74-80% on validation). For every zone and
+A2_WX is accurate but its bands are too narrow (its 90% band covers 74-80% on validation). For every zone and
 delivery day, the last WINDOW days with an out-of-sample forecast and a price public before the decision give the
 errors e = price - quantile; the day's quantiles are then moved so that they would have been right on those days:
   shift     per level tau: q_tau + (tau-quantile of e_tau), all quarter-hours pooled (split-conformal, one-sided)
@@ -13,7 +13,8 @@ and PI90 coverage is within 3 pp of nominal (hypothesis H4's tolerance); --selec
 days (CRPS 12.40 -> 12.19, PI80 0.64 -> 0.79, PI90 0.77 -> 0.90). The same setting is then applied to every arm, so no
 arm gets its own tuning; an arm whose raw bands already meet the 3 pp rule is used raw (A1, A1_WX, A3_NOCOV).
 The first validation days learn from scoring.WARMUP.
-Limits: 91 is the longest window tried (the warm-up has 122 days); levels 1% and 99% rest on few independent days; a sudden regime change shows up only after it happened.
+Limits: 91 is the longest window tried (the warm-up has 122 days); levels 1% and 99% rest on few independent days;
+a sudden regime change shows up only after it happened.
 
 Run: uv run python -m eu_power_desk.recal --select    -> data/scores/recal_select.parquet
      uv run python -m eu_power_desk.recal             -> data/forecasts/recal_{warmup,validation}.parquet (models *_CAL)

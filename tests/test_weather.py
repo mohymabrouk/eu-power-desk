@@ -305,6 +305,35 @@ def test_run_with_a_missing_step_is_left_out_until_refetched(root, caplog):
     assert out[weather.FEATURES].notna().all().all() and not out["nwp_missing"].any()
 
 
+def test_stored_slots_are_the_tables_rows_without_a_fit_or_a_write(root):
+    """The live path: one run scored with the stored PCA, also after more train runs arrived (build would refit)."""
+    for n, d in enumerate([date(2025, 9, 29), date(2025, 9, 30), date(2025, 10, 1)]):
+        write_run(root, d, "DA", seed=n)
+    res = weather.build(root)
+    write_run(root, date(2025, 9, 28), "DA", seed=5)
+    before = {p: p.read_bytes() for p in (root / "weather").iterdir()}
+    run = weather.run_info(root, date(2025, 10, 1), "DA")
+    got, pca_id = weather.stored_slots(root, [run])
+    want = res["table"][res["table"]["delivery_date"] == date(2025, 10, 1)].reset_index(drop=True)
+    pd.testing.assert_frame_equal(got, want)
+    assert pca_id == res["pca"]["pca_id"].iloc[0] and {p: p.read_bytes() for p in (root / "weather").iterdir()} == before
+    empty, _ = weather.stored_slots(root, [])
+    assert empty.empty and list(empty.columns) == list(want.columns)
+
+
+def test_run_info_of_a_run_that_is_not_there_or_not_whole(root):
+    d = date(2026, 12, 17)
+    r = weather.run_info(root, d, "DA")
+    assert (r["run_date"], r["cycle"], r["complete"], r["problem"]) == (date(2026, 12, 16), 0, False, "no manifest")
+    write_run(root, d, "DA", broken=True)
+    assert "failed checks 1" in weather.run_info(root, d, "DA")["problem"]
+    write_run(root, d, "DA")
+    r = weather.run_info(root, d, "DA")
+    assert r["complete"] and r["available_ts"] == pd.Timestamp("2026-12-16 07:34", tz="UTC")
+    weather.run_paths(root, d - timedelta(days=1), 0)[0].unlink()  # a manifest without its grid is no run
+    assert not weather.run_info(root, d, "DA")["complete"]
+
+
 def test_weather_module_does_not_need_eccodes():
     code = "import sys, eu_power_desk.weather, eu_power_desk.features; assert 'eccodes' not in sys.modules"
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0

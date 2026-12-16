@@ -1,0 +1,12 @@
+# Daily: fetches the ECMWF runs the store still misses; trains the weather models only when the month has none yet.
+[Unit]
+Description=eu_power_desk weather runs and monthly model fit: 08:07 Berlin
+
+[Timer]
+OnCalendar=*-*-* 08:07:00 Europe/Berlin
+AccuracySec=1s
+Persistent=true
+Unit=eu-wx@fit-wx.service
+
+[Install]
+WantedBy=timers.target

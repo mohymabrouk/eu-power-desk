@@ -207,6 +207,26 @@ def test_heartbeat_is_marked_only_when_it_reached_telegram(tmp_path, monkeypatch
     assert (mark.read_text().strip() == D.isoformat()) if delivered else not mark.exists()
 
 
+@pytest.mark.parametrize("job, handler, morning, afternoon", [
+    ("forecast", "forecast_job", D, D + timedelta(days=1)), ("fit-wx", "fit_wx_job", D, D + timedelta(days=1)),
+    ("seed-wx", "seed_wx_job", D, D + timedelta(days=1)), ("forecast-wx", "forecast_wx_job", D, D)])
+def test_each_job_gets_its_delivery_day(monkeypatch, job, handler, morning, afternoon):
+    got = []
+    monkeypatch.setattr(daily, "setup_logging", lambda name: LOG)
+    monkeypatch.setattr(daily, handler, lambda d, log: got.append(d) or [])
+    monkeypatch.setattr("sys.argv", ["daily", job])
+    for h, m in ((9, 40), (15, 0)):
+        monkeypatch.setattr(daily, "now_utc", lambda: berlin_ts(D - timedelta(days=1), h, m))
+        daily.main()
+    assert got == [morning, afternoon]
+
+
+def test_the_same_weather_problem_is_reported_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(daily, "LIVE", tmp_path / "live")
+    assert daily.first_time("forecast-wx 2026-12-16: FAILED\n(x)") and not daily.first_time("forecast-wx 2026-12-16: FAILED\n(x)")
+    assert daily.first_time("forecast-wx 2026-12-17: FAILED\n(x)")
+
+
 def test_first_seen_is_when_each_response_arrived(tmp_path, monkeypatch):
     # The API answers slowly: each zone's rows must carry the time its own response arrived, never earlier.
     monkeypatch.setattr(daily, "RAW_LIVE", tmp_path / "raw")

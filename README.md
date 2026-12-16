@@ -7,13 +7,14 @@ Research project: point-in-time EU power data, day-ahead price forecasts and bat
 ```powershell
 uv sync                                   # create .venv from uv.lock
 copy .env.example .env                    # then fill in the keys
-uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf, calendars, zones, weather, features, a0, a1, a2, a3, battery
+uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf, calendars, zones, weather, features, a0, a1, a2, a3, recal, battery
 uv run pytest                             # logic tests; data contracts run only where data/ exists
 ```
 
 Model arms (validation window only until the pre-registration is stamped): `a0` seasonal naives, `a1` LEAR-QRA,
 `a2` LightGBM quantiles, `a3` Chronos-2 zero-shot on CPU (downloads the pinned `amazon/chronos-2` weights, ~0.5 GB,
-once). torch comes from PyTorch's CPU-only index.
+once). torch comes from PyTorch's CPU-only index. `--weather` adds ECMWF zone weather to `a1` and `a2`; `recal` corrects
+bands that are too narrow or too wide from each model's own past errors.
 
 `battery` runs a 10 MW / 20 MWh DE-LU battery over the validation days: FCR offer first, then the day-ahead schedule
 (MILP, HiGHS through scipy), on each model's median and with perfect foresight as the upper bound. `settle` checks
@@ -38,11 +39,22 @@ systemctl list-timers 'eu-*'                            # next runs
 journalctl -u 'eu-daily@*' --since today                # what ran
 ```
 
+Weather forecast: a second forecast for tomorrow (A2_WX: LightGBM quantiles with ECMWF zone weather, raw and
+recalibrated) is issued in the morning, once the 00z ECMWF run is complete and before 11:30 Berlin. It has its own lock
+and decision log (`decision_log_wx.csv`); if the run is late there is none, and the afternoon forecast stands.
+
+```bash
+sudo systemctl start eu-wx@seed-wx.service              # once: past forecasts the recalibration learns from
+sudo systemctl start eu-wx@fit-wx.service               # first model; later ones are fitted on the first of each month
+sudo systemctl enable --now eu-fit-wx.timer eu-forecast-wx.timer
+journalctl -u 'eu-wx@*' --since today
+```
+
 Failures Python cannot report reach Telegram through `deploy/alert.sh`: a job unit that fails for any reason
 (the job never started, the lock timed out) starts `eu-alert@.service`, and a check at 16:00 alerts if the day's
 heartbeat did not go out. A dead server sends nothing; that needs an outside check.
 
-`prereg/v1.yaml` is the pre-registration template. It stays a draft until the validation work is done; the test
+`prereg/v1.yaml` is the pre-registration draft, filled from validation results. It stays a draft until the validation work is done; the test
 window opens only after its OpenTimestamps proof is in a Bitcoin block.
 
 ## Layout
