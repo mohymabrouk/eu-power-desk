@@ -294,7 +294,7 @@ def test_checker_names_each_broken_rule():
 
 def test_settlement_curtails_what_the_battery_cannot_deliver():
     # Sell 10 MW for 2 h at 100 EUR/MWh from 10 MWh: only 9 MWh above E_min exist -> 8.55 MWh delivered.
-    asset, rule = Asset(), RULES["de2026"]
+    asset, rule = Asset(soc_end=0.05), RULES["de2026"]
     ts, fcr = toy([100.0] * 8, [0] * 8, [20.0])
     bid = settle.schedule_bid(T0.date(), fcr["block_start_ts"], [0], ts, sell_mw=[10.0] * 8, buy_mw=[0.0] * 8)
     ledger, tot = settle.settle(bid, pd.Series(100.0, index=ts), fcr, asset, rule)
@@ -315,13 +315,51 @@ def test_settlement_curtails_what_the_battery_cannot_deliver():
 ])
 def test_curtailment_keeps_the_fcr_reserve(sell, buy, delivered):
     # 4 MW of FCR under the 20-min rule: DA volume that would eat into the reserve is curtailed, the reserve stays.
-    asset, rule = Asset(), RULES["de2026"]
+    asset, rule = Asset(soc_end=0.05), RULES["de2026"]
     ts, fcr = toy([50.0] * 8, [0] * 8, [20.0])
     bid = settle.schedule_bid(T0.date(), fcr["block_start_ts"], [4], ts, sell_mw=sell, buy_mw=buy)
     _, tot = settle.settle(bid, pd.Series(50.0, index=ts), fcr, asset, rule)
     assert tot["throughput_mwh"] == pytest.approx(delivered)
     assert tot["curtailed_mwh"] == pytest.approx((sum(sell) + sum(buy)) * 0.25 - delivered)
     assert tot["fcr_eur"] == 80 and tot["violations"] != ""
+
+
+def test_energy_sold_below_the_terminal_soc_is_not_free():
+    # Start at 10 MWh, buy 4 MWh (3.8 stored), then sell 10 MWh, half at 80 and half at 100: the day would end at
+    # 3.274 MWh, 6.726 short of the 10 MWh target. Only the 3.8 MWh bought can go out again (3.61 MWh, at 80); the
+    # latest sales, 1.39 MWh at 80 and 5 MWh at 100, are curtailed at price + phi.
+    asset, rule = Asset(), RULES["de2026"]
+    lam = [20.0] * 4 + [80.0, 80.0, 100.0, 100.0]
+    ts, fcr = toy(lam, [0] * 8, [20.0])
+    bid = settle.schedule_bid(T0.date(), fcr["block_start_ts"], [0], ts, sell_mw=[0.0] * 4 + [10.0] * 4,
+                              buy_mw=[4.0] * 4 + [0.0] * 4)
+    _, tot = settle.settle(bid, pd.Series(lam, index=ts), fcr, asset, rule)
+    short = 10 / 0.95 - 4 * 0.95  # MWh stored
+    assert tot["soc_end_mwh"] == pytest.approx(10) and tot["terminal_shortfall_mwh"] == pytest.approx(0)
+    assert tot["curtailed_mwh"] == pytest.approx(short * 0.95)  # 6.39 MWh: 5 at 100, the rest at 80
+    assert tot["curtail_eur"] == pytest.approx(-(5 * 200 + (short * 0.95 - 5) * 180))
+    assert tot["da_eur"] == pytest.approx(5 * 80 + 5 * 100 - 4 * 20)
+    assert "terminal" in tot["violations"] and tot["violations_delivered"] == ""
+
+
+def test_any_order_book_is_delivered_feasibly_and_never_beats_perfect_foresight():
+    # Orders drawn at random (no optimiser, no care for the SoC): curtailment must leave a feasible schedule and cost
+    # enough that R2 still holds, whatever was accepted.
+    rng = np.random.default_rng(9)
+    curtailed = 0
+    for _ in range(150):
+        lam, block, pi, asset, rule = random_day(rng)
+        ts, fcr = toy(lam, block, pi)
+        rows = 3 * len(lam)
+        da = pd.DataFrame({"event_ts": np.repeat(ts, 3), "limit_eur_mwh": rng.choice([np.nan, -20, 40, 90, 140], rows),
+                           "sell_mw": rng.choice([0, 0, 2, 5], rows).astype(float),
+                           "buy_mw": rng.choice([0, 0, 2, 5], rows).astype(float)})
+        r = pd.Series(rng.integers(0, 9, len(pi)), index=pd.DatetimeIndex(fcr["block_start_ts"]))
+        _, tot = settle.settle(settle.Bid(T0.date(), r, da), pd.Series(lam, index=ts), fcr, asset, rule)
+        assert tot["violations_delivered"] == "" and tot["terminal_shortfall_mwh"] <= 1e-6
+        assert tot["pnl_eur"] <= battery.solve_day(lam, block, pi, asset, rule).objective + 1e-6
+        curtailed += tot["curtailed_mwh"] > 0
+    assert curtailed > 100
 
 
 def test_settlement_is_independent_of_the_optimiser():
@@ -413,6 +451,26 @@ def test_backtest_end_to_end_on_synthetic_days():
         qa, qb = (x[(x["arm"] == arm) & (x["reason"] == "da")][["ts", "side", "qty"]].reset_index(drop=True)
                   for x in (ledger, ledger2))
         pd.testing.assert_frame_equal(qa, qb)
+
+
+def test_forecast_pairs_use_each_forecast_at_its_own_decision():
+    # X = (M1 at the FCR decision, M2 at the DA decision): FCR MW of M1's arm, DA schedule of M2 under those MW.
+    days = [date(2025, 12, 1), date(2025, 12, 2)]
+    prices, fcr, fc = synthetic_inputs(days)
+    newer = fc["model"] == "M2"  # M2's newest input is out at 09:00 on D-1: after the FCR decision, before the DA one
+    fc.loc[newer, "inputs_available_max"] = [pd.Timestamp(berlin_ts(d - timedelta(days=1), 9))
+                                             for d in fc.loc[newer, "delivery_date"]]
+    daily, ledger, _ = battery.run(prices, fcr, fc, days, pairs={"X": ("M1", "M2"), "M1": ("M1", "M1")})
+    assert (daily["status"] == "ok").all() and daily["identity_err_eur"].max() <= 1e-6
+    r = daily.set_index(["arm", "delivery_date"])[[f"r_b{b}" for b in range(6)]]
+    assert r.loc["PTO-X"].equals(r.loc["PTO-M1"])
+    alone = battery.solve_day(fc.loc[newer & (fc["delivery_date"] == days[0]), "q50"], battery.blocks_of(
+        target_index(days[0])), battery.fcr_forecast(fcr, days[0])[0], r_fixed=r.loc[("PTO-X", days[0])])
+    sold = ledger[(ledger["arm"] == "PTO-X") & (ledger["delivery_date"] == days[0]) & (ledger["side"] == "sell")
+                  & (ledger["reason"] == "da")]
+    assert sold["qty"].sum() == pytest.approx(alone.d.sum() / 4)
+    with pytest.raises(RuntimeError, match="not before the FCR decision"):
+        battery.run(prices, fcr, fc, days, pairs={"X": ("M2", "M2")})
 
 
 def test_day_without_prices_drops_out_for_every_arm():

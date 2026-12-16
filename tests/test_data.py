@@ -420,6 +420,20 @@ def test_live_decision_log_matches_files_and_tokens(name):
         assert bool(r["on_time"]) == (min(tokens.values()) < pd.Timestamp(r["deadline"]))
 
 
+def test_stochastic_battery_contract():
+    """Validation days only; no arm beats perfect foresight; what is delivered is always a feasible schedule; the arms
+    shared with battery.py earn the same there."""
+    daily = table("battery", "stochastic_daily.parquet")
+    assert set(daily["delivery_date"]) <= set(scoring.days_between(*scoring.VALIDATION))
+    assert not daily.duplicated(["arm", "delivery_date"]).any()
+    ok = daily[daily["status"] == "ok"]
+    assert (ok["pf_excess_eur"] <= battery.EPS).all() and ok["violations_delivered"].eq("").all()
+    base = table("battery", "battery_validation_daily.parquet").set_index(["arm", "delivery_date"])["pnl_eur"]
+    both = ok.set_index(["arm", "delivery_date"])["pnl_eur"].to_frame("a").join(base.rename("b"), how="inner")
+    both = both[both.index.get_level_values("arm").isin(["PF", "DA-PF", "FCR-MAX", "PTO-A1", "PTO-A3_NOCOV"])]
+    assert len(both) and np.allclose(both["a"], both["b"], atol=1e-3)
+
+
 # ---------------------------------------------------------------- weather features
 
 def test_weather_table_contract():

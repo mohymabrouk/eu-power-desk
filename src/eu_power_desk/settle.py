@@ -12,8 +12,10 @@ Settlement of one delivery day (spec section 4):
    ties fully accepted (documented simplification); limit NaN = price-independent (always accepted). DA cash is
    paid on the accepted volume.
 3. Physical re-simulation of the SoC with the FCR band: the net accepted position is delivered; volume that breaks
-   power headroom, the SoC band or the daily cycle cap is curtailed and charged at |lambda_t| + phi (imbalance
-   proxy; spec phi in {50, 100}). A deterministic schedule never needs it; bid curves (SP arms, later) may.
+   power headroom, the SoC band, the daily cycle cap or the terminal SoC is curtailed and charged at |lambda_t| + phi
+   (imbalance proxy; spec phi in {50, 100}). A deterministic schedule never needs it; bid curves (stochastic.py) do
+   whenever the realised prices accept a mix of steps that no scenario had. What is delivered is always a feasible
+   schedule and curtailing always costs money, so PF dominance (R2) holds for curves too.
 4. Degradation c_deg * throughput (charge + discharge, grid side, after curtailment).
 5. A ledger row per cash flow: (delivery_date, ts, reason in {fcr, da, curtail, degr}, market, side, qty, unit,
    price, cash_eur).
@@ -183,25 +185,33 @@ def fcr_per_quarter_hour(fcr: pd.Series, blocks: pd.DataFrame, event_ts: pd.Date
 
 
 def deliver(c, d, r_qh, asset: Asset, rule: FcrRule, dt_h: float = DT_H, tol: float = TOL):
-    """Physical re-simulation in time order: the part of c / d that breaks power headroom, the SoC band (at both ends
-    of the quarter-hour) or the cycle cap is curtailed. Returns (delivered c, delivered d, SoC at n+1 boundaries)."""
+    """Physical re-simulation in time order: the part of c / d (never both in one quarter-hour) that breaks power
+    headroom, the cycle cap, the SoC band (at both ends of the quarter-hour) or the terminal SoC is curtailed.
+
+    The SoC limits are first tightened backwards, so that the volumes still to come can always reach every later limit
+    (a block with more FCR, the end of the day): a sale is cut as soon as no later purchase could make up for it.
+    Returns (delivered c, delivered d, SoC at n+1 boundaries)."""
     c, d, r = (np.asarray(x, dtype=float) for x in (c, d, r_qh))
     n = len(c)
+    head = np.maximum(asset.p_mw - r, 0.0)
+    c_max, d_max = np.minimum(c, head), np.minimum(d, head)
+    used = np.minimum(np.cumsum(d_max) * dt_h, asset.n_cyc * asset.e_mwh)  # the cycle cap drops the latest discharges
+    d_max = np.minimum(d_max, np.diff(used, prepend=0.0) / dt_h)
+    r_end = np.maximum(r, np.r_[r[1:], r[-1:]])  # the end of quarter-hour t is also the start of t + 1
+    low = asset.e_min + r_end * rule.tau_h / asset.eta_d
+    high = asset.e_max - r_end * rule.tau_h * asset.eta_c
+    low[-1] = max(low[-1], asset.e_target)
+    for t in range(n - 2, -1, -1):
+        low[t] = max(low[t], low[t + 1] - asset.eta_c * c_max[t + 1] * dt_h)
+        high[t] = min(high[t], high[t + 1] + d_max[t + 1] * dt_h / asset.eta_d)
     c_out, d_out, e = c.copy(), d.copy(), np.empty(n + 1)
     e[0] = asset.e0
-    discharged = 0.0
     for t in range(n):
-        r_end = max(r[t], r[t + 1]) if t + 1 < n else r[t]
-        low = asset.e_min + r_end * rule.tau_h / asset.eta_d
-        high = asset.e_max - r_end * rule.tau_h * asset.eta_c
-        head = max(asset.p_mw - r[t], 0.0)
-        dd = min(d[t], head, max((e[t] - low) * asset.eta_d / dt_h, 0.0),
-                 max((asset.n_cyc * asset.e_mwh - discharged) / dt_h, 0.0))
-        cc = min(c[t], head, max((high - e[t]) / (asset.eta_c * dt_h), 0.0))
+        dd = min(d_max[t], max((e[t] - low[t]) * asset.eta_d / dt_h, 0.0))
+        cc = min(c_max[t], max((high[t] - e[t]) / (asset.eta_c * dt_h), 0.0))
         d_out[t] = d[t] if d[t] - dd <= tol else dd  # a feasible schedule is settled exactly as bid
         c_out[t] = c[t] if c[t] - cc <= tol else cc
         e[t + 1] = e[t] + (asset.eta_c * c_out[t] - d_out[t] / asset.eta_d) * dt_h
-        discharged += d_out[t] * dt_h
     return c_out, d_out, e
 
 
@@ -262,5 +272,6 @@ def settle(bid: Bid, lam: pd.Series, fcr_price: pd.DataFrame, asset: Asset, rule
         "fcr_mw_mean": float(r.mean()) if len(r) else 0.0,
         "fcr_blocks": int((r > 0).sum()),
         "violations": "; ".join(violations),
+        "violations_delivered": "; ".join(check(c, d, r_qh, asset, rule, tol=1e-4)),  # must be empty for every arm
     }
     return ledger, totals

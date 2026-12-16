@@ -7,7 +7,7 @@ Research project: point-in-time EU power data, day-ahead price forecasts and bat
 ```powershell
 uv sync                                   # create .venv from uv.lock
 copy .env.example .env                    # then fill in the keys
-uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf, calendars, zones, weather, features, a0, a1, a2, a3, recal, battery
+uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf, calendars, zones, weather, features, a0, a1, a2, a3, recal, battery, stochastic
 uv run pytest                             # logic tests; data contracts run only where data/ exists
 ```
 
@@ -19,6 +19,12 @@ bands that are too narrow or too wide from each model's own past errors.
 `battery` runs a 10 MW / 20 MWh DE-LU battery over the validation days: FCR offer first, then the day-ahead schedule
 (MILP, HiGHS through scipy), on each model's median and with perfect foresight as the upper bound. `settle` checks
 and settles every schedule independently of the optimiser.
+
+`stochastic` bids the same battery from price scenarios instead of a single forecast: a Gaussian copula on each model's
+past errors gives 50 weighted day-ahead paths, a first program sets the FCR offer at 07:30 and a second one the
+day-ahead bid curves at 11:30. It runs next to the deterministic arms on the same forecasts, with two variants:
+independent quarter-hours, and no FCR. Orders the battery cannot deliver at the realised prices are curtailed at an
+imbalance cost. Finished days are kept, so a rerun only solves what is missing.
 
 Stamping and live jobs (needs `openssl`; Git for Windows ships one):
 

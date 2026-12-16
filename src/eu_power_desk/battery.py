@@ -1,8 +1,8 @@
 """Battery optimiser for DE-LU: FCR stage then DA stage, perfect foresight, validation backtest.
 
 Quant-dev spec sections 3, 4, 9 (step 1: deterministic MILP, feasibility checker, settlement ledger, tests);
-research spec section 6 (arms, P&L per MW, Kendall tau). The two-stage stochastic copula arm (SP-COP) is not built
-yet; its seam is `solve_day(..., r_fixed=...)` for stage 2 and the bid-curve rows of `settle.Bid`.
+research spec section 6 (arms, P&L per MW, Kendall tau). The two-stage stochastic arms (SP-COP, SP-IND, DA-COP) are in
+stochastic.py, which runs this module's arms on the same forecasts for comparison.
 
 Deterministic MILP per delivery day (PF on realised prices, PTO on a forecast median), solved with HiGHS through
 scipy.optimize.milp. Variables per quarter-hour t: c_t, d_t >= 0 (MW), u_t binary, e_t (MWh, end of t); per FCR
@@ -24,12 +24,14 @@ Arms (all settled by settle.py on realised prices, per day, every day starting a
   FCR-MAX    rule-based: floor(P / kappa) MW in every block, no DA (research spec's heuristic H2).
   PTO-X      stage 1 at the FCR decision (common.DECISIONS["FCR"], 07:30 Berlin D-1): MILP on forecaster X's median
              and the FCR price forecast pi_bar_b -> r_b; stage 2 at the DA decision: same MILP with r fixed -> a
-             price-independent DA schedule. X in A0, A0_EPF, A1, A2, A3, A3_NOCOV (NAIVE_D1 is a check only).
+             price-independent DA schedule. X in A0, A0_EPF, A1, A2, A3, A3_NOCOV (NAIVE_D1 is a check only). `run`
+             also takes X as a pair (stage-1 forecast, stage-2 forecast), for weather models whose newer run is out
+             only before the DA decision.
   DA-PTO-X   stage 2 with r = 0 (deterministic analogue of the spec's DA-only arm).
 FCR price forecast pi_bar_b (spec section 3): mean German settlement price of the same block over the last 28 delivery
 days whose results were public strictly before the FCR decision (D-1's results: 08:30 on D-2, a few days 14:30).
-The DA forecasts are the validation tables in data/forecasts/; a PTO arm uses a forecast at the FCR stage only if all
-its inputs were public before 07:30 D-1 (true for every arm: their newest input is D-1's prices, public 13:00 D-2).
+The DA forecasts are the validation tables in data/forecasts/; a stage uses a forecast only if all its inputs were
+public before that stage's decision (here even the FCR one: their newest input is D-1's prices, public 13:00 D-2).
 
 Checks (spec sections 4, 5): R1 identity settle(PF) == PF objective (1e-6 EUR), the same identity for every optimiser
 artefact on the prices it was optimised on (ex ante), R2 PF dominance on every day, the feasibility checker on every
@@ -209,24 +211,32 @@ def _identity(bid: Bid, lam, ts, fday: pd.DataFrame, pi, sol: Solution, asset, r
     return abs(tot["pnl_eur"] - sol.objective)
 
 
+def check_inputs(name: str, d: date, stage: str, newest: pd.Timestamp) -> None:
+    """TS1: a decision may only use inputs public strictly before it."""
+    if not newest < decision_ts(d, stage):  # also refuses a missing time
+        raise RuntimeError(f"{name} {d}: input published at {newest}, not before the {stage} decision")
+
+
 # ---------------------------------------------------------------- backtest
 
 def run(prices: pd.DataFrame, fcr: pd.DataFrame, forecasts: pd.DataFrame, days: list[date],
-        asset: Asset = Asset(), rule: FcrRule = RULES[DEFAULT_RULE], models: list[str] | None = None):
+        asset: Asset = Asset(), rule: FcrRule = RULES[DEFAULT_RULE], pairs: dict[str, tuple[str, str]] | None = None):
     """Every arm on every day, settled on realised data.
 
     prices: realised DA rows of the zone (event_ts, resolution_min, price_eur_mwh); fcr: German FCR rows
     (delivery_date, block_start_ts, block_end_ts, settlement_price_eur_mw, available_ts) incl. history before the
-    first day; forecasts: model, delivery_date, event_ts, inputs_available_max, q50.
+    first day; forecasts: model, delivery_date, event_ts, inputs_available_max, q50; pairs: arm suffix -> (forecast
+    model at the FCR decision, forecast model at the DA decision), default every model with itself.
     Returns (daily results, ledger, solves)."""
     scoring.assert_test_locked(days)
-    if models is None:
+    if pairs is None:
         models = sorted(forecasts["model"].unique(), key=lambda m: (MODELS.index(m) if m in MODELS else len(MODELS), m))
+        pairs = {m: (m, m) for m in models}
     lam_all = to_quarter_hours(prices[["event_ts", "resolution_min", "price_eur_mwh"]]).set_index("event_ts")
     lam_all = lam_all["price_eur_mwh"]
     fc = {(m, d): g.sort_values("event_ts") for (m, d), g in forecasts.groupby(["model", "delivery_date"])}
     fcr_day = {d: g.sort_values("block_start_ts") for d, g in fcr.groupby("delivery_date")}
-    arms = ["PF", "DA-PF", "FCR-MAX", *(f"{p}{m}" for p in ("PTO-", "DA-PTO-") for m in models)]
+    arms = ["PF", "DA-PF", "FCR-MAX", *(f"{p}{m}" for p in ("PTO-", "DA-PTO-") for m in pairs)]
     rows, ledgers, solves = [], [], []
 
     def solve(arm, d, stage, lam, block, pi, r_fixed=None) -> Solution:
@@ -275,20 +285,23 @@ def run(prices: pd.DataFrame, fcr: pd.DataFrame, forecasts: pd.DataFrame, days: 
         record("FCR-MAX", d, schedule_bid(d, starts, r_rule, [], [], []), lam, fday, [])
 
         fcr_hat = fcr_forecast(fcr, d)
-        for m in models:
-            g = fc.get((m, d))
-            ok = g is not None and len(g) == len(ts) and (pd.DatetimeIndex(g["event_ts"]) == ts).all()
+        for m, (model1, model2) in pairs.items():
+            g1, g2 = fc.get((model1, d)), fc.get((model2, d))
+            ok = all(g is not None and len(g) == len(ts) and (pd.DatetimeIndex(g["event_ts"]) == ts).all()
+                     for g in (g1, g2))
             if not ok or fcr_hat is None:
                 failed(f"PTO-{m}", d, "no_forecast")
                 failed(f"DA-PTO-{m}", d, "no_forecast")
                 continue
-            lam_hat = g["q50"].to_numpy(dtype=float)
+            lam_hat1, lam_hat = (g["q50"].to_numpy(dtype=float) for g in (g1, g2))
             pi_hat, fcr_avail = fcr_hat
-            inputs = max(g["inputs_available_max"].max(), fcr_avail)
-            if inputs >= decision_ts(d, "FCR"):  # TS1 for the FCR stage (the DA stage is later, so covered too)
-                raise RuntimeError(f"{m} {d}: input published at {inputs}, not before the FCR decision")
-            extra = {"inputs_available_max": inputs, "decision_ts_fcr": decision_ts(d, "FCR")}
-            s1 = solve(f"PTO-{m}", d, "fcr", lam_hat, block, pi_hat)
+            inputs = max(g1["inputs_available_max"].max(), fcr_avail)
+            inputs_da = max(g2["inputs_available_max"].max(), fcr_avail)
+            check_inputs(model1, d, "FCR", inputs)
+            check_inputs(model2, d, "DA", inputs_da)
+            extra = {"inputs_available_max": inputs, "decision_ts_fcr": decision_ts(d, "FCR"),
+                     "inputs_available_max_da": inputs_da, "decision_ts_da": decision_ts(d, "DA")}
+            s1 = solve(f"PTO-{m}", d, "fcr", lam_hat1, block, pi_hat)
             if s1.status != "optimal":
                 failed(f"PTO-{m}", d, s1.status)
             else:
@@ -321,14 +334,16 @@ def common_days(daily: pd.DataFrame) -> list[date]:
     return sorted(per_day[per_day == daily["arm"].nunique()].index)
 
 
-def summarise(daily: pd.DataFrame, crps: pd.Series, asset: Asset, common: list[date]):
+def summarise(daily: pd.DataFrame, crps: pd.Series, asset: Asset, common: list[date],
+              families: tuple[str, ...] = ("PTO-", "DA-PTO-")):
     """Per arm on common days: mean daily P&L, per MW, EUR/MW/yr, % of PF and of DA-PF, FCR share, cycles, solve
-    times; Kendall tau between forecasters' CRPS rank and P&L rank. Returns (summary, kendall)."""
+    times; Kendall tau between forecasters' CRPS rank and P&L rank within each family (arm = family prefix + name in
+    crps). Returns (summary, kendall)."""
     c = daily[(daily["status"] == "ok") & daily["delivery_date"].isin(common)]
     total = c.groupby("arm")["pnl_eur"].sum()
     rows = []
     for arm, g in c.groupby("arm", sort=False):
-        model = arm.removeprefix("DA-").removeprefix("PTO-") if "PTO-" in arm else None
+        model = next((arm.removeprefix(f) for f in families if arm.startswith(f)), None)
         rows.append({
             "arm": arm, "days": len(g), "mean_pnl_eur_day": g["pnl_eur"].mean(),
             "eur_per_mw_day": g["pnl_eur"].mean() / asset.p_mw,
@@ -338,14 +353,14 @@ def summarise(daily: pd.DataFrame, crps: pd.Series, asset: Asset, common: list[d
             "da_eur_day": g["da_eur"].mean(), "fcr_eur_day": g["fcr_eur"].mean(), "degr_eur_day": g["degr_eur"].mean(),
             "fcr_mw_mean": g["fcr_mw_mean"].mean(), "fcr_block_share": g["fcr_blocks"].sum() / (N_BLOCKS * len(g)),
             "cycles_day": g["cycles"].mean(), "curtail_day_share": (g["curtailed_mwh"] > 0).mean(),
-            "optimism_gap_eur_day": (g["obj_exante_eur"] - g["pnl_eur"]).mean() if "PTO-" in arm else np.nan,
+            "optimism_gap_eur_day": (g["obj_exante_eur"] - g["pnl_eur"]).mean() if model else np.nan,
             "solve_ms_p50": 1e3 * g["solve_s"].quantile(0.5), "solve_ms_p95": 1e3 * g["solve_s"].quantile(0.95),
             "crps_de_lu": crps.get(model, np.nan) if model else np.nan,
             "c_deg": asset.c_deg, "n_cyc": asset.n_cyc, "fcr_rule": g["fcr_rule"].iloc[0],
         })
     summary = pd.DataFrame(rows)
     kendall = []
-    for prefix in ("PTO-", "DA-PTO-"):
+    for prefix in families:
         s = summary[summary["arm"].str.startswith(prefix) & summary["crps_de_lu"].notna()]
         if len(s) >= 3:  # tau > 0: the lower-CRPS forecaster also earns more
             tau, p = stats.kendalltau(s["crps_de_lu"], -s["mean_pnl_eur_day"])
@@ -353,17 +368,25 @@ def summarise(daily: pd.DataFrame, crps: pd.Series, asset: Asset, common: list[d
     return summary, pd.DataFrame(kendall)
 
 
-def load_inputs(first: date, last: date) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.Series]:
-    """DE-LU prices, German FCR prices (with 60 days of history) and the forecast medians, filtered at read time so
-    nothing outside [first - 60 days, last] is loaded; daily DE-LU CRPS per model from data/scores."""
-    span = [("delivery_date", ">=", first), ("delivery_date", "<=", last)]
+def load_market(first: date, last: date) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """DE-LU prices and German FCR prices (with 60 days of history), filtered at read time so nothing outside
+    [first - 60 days, last] is loaded."""
     prices = pd.read_parquet(DATA / "entsoe" / "da_price.parquet",
-                             columns=["zone", "delivery_date", "event_ts", "resolution_min", "price_eur_mwh"],
-                             filters=[("zone", "==", ZONE), *span])
+                             columns=["zone", "delivery_date", "event_ts", "resolution_min", "price_eur_mwh",
+                                      "available_ts"],
+                             filters=[("zone", "==", ZONE), ("delivery_date", ">=", first),
+                                      ("delivery_date", "<=", last)])
     fcr = pd.read_parquet(DATA / "fcr" / "fcr_de_price.parquet",
                           columns=["delivery_date", "block_start_ts", "block_end_ts", "settlement_price_eur_mw",
                                    "available_ts"],
                           filters=[("delivery_date", ">=", first - timedelta(days=60)), ("delivery_date", "<=", last)])
+    return prices, fcr
+
+
+def load_inputs(first: date, last: date) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.Series]:
+    """load_market plus the validation forecast medians and the daily DE-LU CRPS per model from data/scores."""
+    span = [("delivery_date", ">=", first), ("delivery_date", "<=", last)]
+    prices, fcr = load_market(first, last)
     fc, crps = [], []
     for name, models in FORECASTS.items():
         fc.append(pd.read_parquet(DATA / "forecasts" / f"{name}.parquet",
