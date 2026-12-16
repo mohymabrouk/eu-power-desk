@@ -1,5 +1,7 @@
-# Pre-registration v1 (research spec, section 8). TEMPLATE: fill every TODO on validation results only.
-# Freeze steps: remove the DRAFT status, commit, tag prereg-v1, run
+# Pre-registration v1 (research spec, section 8). DRAFT, filled from validation results only (2026-12-16).
+# Not final while any line says USER DECISION (a choice still to be made), NOT BUILT (the arm does not exist yet) or
+# PENDING (a validation run still to finish). Code hashes are of the committed files and are refreshed at the freeze.
+# Freeze steps: settle those lines, remove the DRAFT status, commit, tag prereg-v1, run
 #   uv run python -m eu_power_desk.stamp prereg/v1.yaml
 # push, wait for the Bitcoin proof (uv run python -m eu_power_desk.stamp --upgrade prereg/v1.yaml), then run
 # the test once. The test window stays locked in code until that proof is in a Bitcoin block.
@@ -12,8 +14,9 @@ splits:
   train: [2024-03-07, 2025-09-30]
   validation: [2025-10-01, 2026-02-28]
   test: [2026-03-01, 2026-11-30]
+  warmup: [2025-06-01, 2025-09-30]  # inside train: rolling out-of-sample forecasts that recalibration and scenarios learn from
 zones: [DE-LU, FR, NL, AT, PL, CZ, HU, SE3, SE4, NO2]
-decision_times_berlin_d_minus_1: {FCR: "TODO 07:30 or 07:45", DA: "11:30"}
+decision_times_berlin_d_minus_1: {FCR: "USER DECISION 07:30 (as coded) or 07:45", DA: "11:30"}
 
 metrics:
   primary: CRPS on G21 quantiles, trapezoidal weights, mean over the day's quarter-hours (day-level loss)
@@ -21,10 +24,11 @@ metrics:
   secondary: [CRPS on G99, PI80 and PI90 coverage, PIT histograms, energy score of copula paths, GW, MCS 90%]
   common_days: every arm is scored on the days where every arm and the actual price are complete
   late_forecast: a live artefact without a verified RFC 3161 token before the decision time counts as a miss
+  price_limits: "USER DECISION clip every arm's quantiles to the SDAC clearing limits of the day? (can only lower the loss; Chronos-2's q01 crossed the floor on 89 validation quarter-hours)"
 
 tests:
   dm: day-level loss differential; Newey-West variance, bandwidth floor(4 (T/100)^(2/9)); HLN correction; t(T-1); one-sided
-  dm_variance_note: "TODO decide: NW + HLN over-rejects under positive autocorrelation (about 8% at AR 0.3 in our simulation); keep, or use fixed-b / EWC"
+  dm_variance_note: "USER DECISION: NW + HLN over-rejects under positive autocorrelation (about 8% at AR 0.3 in our simulation; loss differences on validation have lag-1 autocorrelation -0.1 to 0.25); keep it, or use fixed-b / EWC"
   gw: instruments (1, d_{t-1}), chi2(2), secondary and descriptive (expanding windows)
   coverage_ci: 7-day moving-block bootstrap over days, 10000 replications, seed 0
   alpha: 0.05
@@ -39,29 +43,82 @@ hypotheses:
   H4: PI80 and PI90 coverage within +-3 pp in at least 8 of 10 zones; block-bootstrap CI; descriptive
   H5: battery daily P&L of SP-COP-P minus SP-COP-LEAR > 0; moving-block bootstrap 95% CI (block 7, 10000 reps); headline battery result
   H6: two-stage FCR co-optimisation > DA-only stochastic with a rule-based FCR; same CI; secondary
+  open: "USER DECISION: P, the fine-tuned Chronos-2 of H1-H5, is not built. (a) build it before the stamp, or (b) name the best validated arm as P (A1_WX or A2_WX_CAL) and test H3 as A1_WX vs A1 / A2_WX vs A2. Also: is the reference A1 price-only, or A1_WX with the same weather?"
 
-mde_on_validation:  # 2.80 * sigma_HAC / sqrt(T), per zone and pooled, in EUR/MWh and % of the reference loss
-  H1: TODO
-  H1_pooled: TODO
-  H2: TODO
-  H3: TODO
-  H5: TODO
+mde_on_validation:  # 2.80 * sigma_HAC / sqrt(T), T = 151 days, in % of the reference loss; on the 275 test days about x 0.74
+  note: P does not exist yet, so each line is measured on the closest pair of arms that does
+  H1: {pair: A3_NOCOV vs A1, DE-LU: 7.9, FR: 6.1, NL: 7.8, AT: 6.4, PL: 11.4, CZ: 6.2, HU: 6.7, SE3: 7.4, SE4: 5.9, NO2: 8.0}
+  H1_pooled: {pair: A3_NOCOV vs A1, pooled: 3.9}
+  H2: NOT BUILT (A4)
+  H3:
+    - {pair: A1_WX vs A1, pooled: 3.4, DE-LU: 8.9, FR: 8.1, NL: 8.7, AT: 3.1, PL: 7.1, CZ: 3.3, HU: 2.8, SE3: 9.5, SE4: 8.5, NO2: 13.1}
+    - {pair: A2_WX vs A2, pooled: 5.5, DE-LU: 14.2, FR: 11.2, NL: 12.9, AT: 4.4, PL: 7.8, CZ: 5.6, HU: 6.3, SE3: 10.7, SE4: 10.3, NO2: 22.6}
+  H5: PENDING (SP-COP); deterministic stand-in PTO-A3_NOCOV vs PTO-A1 = 4.2 EUR/MW/day, 2.0% of the P&L
+  H6: PENDING (SP-COP)
 
-arms:  # each with code commit, config hash, seeds, model weights hash
-  A0: {rule: "D-7 same Berlin clock slot + 28-day error quantiles", code: TODO}
-  A0_EPF: {rule: "D-7 Mon/Sat/Sun, D-1 Tue-Fri + 28-day error quantiles", code: TODO}
-  A1: {name: LEAR-QRA, code: TODO, config_sha256: TODO}
-  A2: {name: LightGBM-q, code: TODO, config_sha256: TODO, seeds: TODO}
-  A3: {name: Chronos-2 zero-shot, weights_sha256: TODO}
-  A4: {name: Chronos-3 zero-shot, weights_sha256: TODO}
-  P: {name: Chronos-2 fine-tuned, method: "TODO LoRA or full", seeds: TODO, weights_sha256: TODO}
-  P_noNWP: {name: Chronos-2 fine-tuned without NWP, seeds: TODO, weights_sha256: TODO}
+validation_results:  # mean CRPS over the 10 zones, EUR/MWh, 151 days; every choice below was made on these
+  A0_EPF: 19.46
+  A1: 13.67
+  A2: 14.84
+  A3_NOCOV: 12.98
+  A1_WX: {crps: 12.41, PI80: 0.78, PI90: 0.88}
+  A2_WX: {crps: 12.40, PI80: 0.64, PI90: 0.77}
+  A2_WX_CAL: {crps: 12.19, PI80: 0.79, PI90: 0.90}
+
+arms:
+  A0: {rule: "D-7 same Berlin clock slot + 28-day error quantiles", code: {file: src/eu_power_desk/a0.py, commit: 6fe6826, sha256: 31bd0ff66295f4808e81a245f530458510e9fdf0da7dcc4af753c1ae068407a5}}
+  A0_EPF: {rule: "D-7 Mon/Sat/Sun, D-1 Tue-Fri + 28-day error quantiles", code: same file as A0}
+  A1:
+    name: LEAR-QRA, prices only
+    config: LEAR on 182 and 364 days, asinh, weekly refit; quantile regression averaging on 182 days, pooled by hour
+    seeds: none (deterministic)
+    code: {file: src/eu_power_desk/a1.py, commit: 9abd202, sha256: 275544d097031912643eac8013a274d663c44c49d9613dee1ba3e6eadc5a7c0f}
+  A1_WX: {name: A1 + zone weather of the 00z D-1 run (zone means only), code: same file as A1}
+  A2:
+    name: LightGBM quantile regression, prices only
+    config: {n_estimators: 400, learning_rate: 0.05, num_leaves: 31, min_child_samples: 100, subsample: 0.8, subsample_freq: 1, colsample_bytree: 0.9, refit: monthly, tuned: false}
+    seeds: [0]
+    code: {file: src/eu_power_desk/a2.py, commit: 9abd202, sha256: e60a0ad14e6d6d447eeaf78bab7c5d769f137d6b6efe0b75fa1466eddd83e7f6}
+  A2_WX: {name: A2 + zone weather of the 00z D-1 run (means and PCA scores), code: same file as A2}
+  A3:
+    name: Chronos-2 zero-shot, context 8192 quarter-hours
+    variant: "USER DECISION: with calendar covariates (spec) or price only (A3_NOCOV, better on validation in 9 of 10 zones)"
+    model: amazon/chronos-2
+    revision: 29ec3766d36d6f73f0696f85560a422f50e8498c
+    weights_sha256: ddcda3c7508bf2528087723e98a20707cc04b7f370ae275a9fd88078ddba4f42
+    code: {file: src/eu_power_desk/a3.py, commit: 9abd202, sha256: bf3db611310c3d80eb6904b8961c0abf325b03305064a5d59af90ac73c4f3116}
+  A4: {name: Chronos-3 zero-shot, weights_sha256: NOT BUILT}
+  P: {name: Chronos-2 fine-tuned, method: NOT BUILT, seeds: NOT BUILT, weights_sha256: NOT BUILT}
+  P_noNWP: {name: Chronos-2 fine-tuned without NWP, seeds: NOT BUILT, weights_sha256: NOT BUILT}
+
+recalibration:  # applied to an arm only if its raw pooled PI80 or PI90 is off by more than 3 pp on validation
+  rule: each quantile level is shifted by the same-level quantile of its own errors over the last 91 available days
+  chosen_from: 3 methods x 3 windows on A2_WX, lowest pooled CRPS among the settings within 3 pp of nominal
+  applies_to: [A2, A2_WX]
+  code: {file: src/eu_power_desk/recal.py, commit: 2a8e3a2, sha256: 61563df178c8f874e69a1409784a0a16ee73e82b2b5190f70b09d7c307711188}
+
+battery:
+  asset: 10 MW / 20 MWh, 0.95 each way, start and end at 50%
+  fcr_rule: 20 min of full power per side, kappa 1.25, whole MW, 6 blocks
+  degradation_eur_per_mwh: "USER DECISION: 10 (as coded; grid 0, 10, 20, 30)"
+  max_cycles_per_day: "USER DECISION: 1.5 (as coded; grid 1, 1.5, 2)"
+  assumptions: every bid is awarded, FCR activation and state-of-charge management cost nothing
+  deterministic_arms: {file: src/eu_power_desk/battery.py, commit: fb11954, sha256: 4c6c505a707557c2b1739c26ec22d2e096c672e59c63f29289d44d623e2b42cc}
+  settlement: {file: src/eu_power_desk/settle.py, commit: fb11954, sha256: 00588d7a120edec01593f757a51f52ed52f881467eaaf14bcf2a8f3e4d099eb6}
+  SP_COP: PENDING (two-stage stochastic programme with copula scenarios)
+
+scoring_code: {file: src/eu_power_desk/scoring.py, commit: 9abd202, sha256: 91cf1e783c89ad5d6d5bee840c397dc1345f903d4e263289cf99c4d661f15fc3}
+weather_code: {file: src/eu_power_desk/weather.py, commit: eee3b70, sha256: 0bd98534478e4ac2eba77393ffdb93d035528282fdfc9d0b29e782d83d709b1e}
+feature_code: {file: src/eu_power_desk/features.py, commit: eee3b70, sha256: 0954f47b17ad07b39259c05cf3e250840a0dc3b0cb239c5308f52c88acbc31dd}
 
 data_manifests_sha256:  # train and validation inputs as used; the test inputs are hashed when the test runs
-  prices: TODO
-  load_forecasts: TODO
-  weather: TODO
-  feature_panel: TODO
+  prices: 487edf33a00ef32d21be2aa70bbd355bf873e123fee244280bb967e4848e9073
+  load_forecasts: 2182941413ea16af6dc362204d6e59375f32cdfbb1208168b23efaec34fc93d6  # in the panel, not used by any arm
+  feature_panel: d92bd0156df6a306531c540d898723ab949b526c33630eb93027a59cf8307520
+  weather_zone_features: 3ed987d4f2f18a1b9b9a01b16ce6272409a17f88ee72824a6066807d41b518f0
+  weather_pca: 263c8ffe39df615dbef254c485addff26a1701fc7fd2bc1e70843a7f4da6c7e7  # fitted on train only, pca_id f119e8b8c555
+  feature_panel_weather: b7fe6a77655b23e061b242d48e1ef679e347a04c04086ae12cbee1397e8bf028
+  note: the weather tables grow when the backfill reaches 2026-12; the PCA and all train and validation rows must stay identical
 
 kill_criteria:
   K1: if P does not beat A3 by at least 2% pooled CRPS on validation, drop fine-tuning (study becomes zero-shot vs LEAR-QRA)
@@ -70,5 +127,11 @@ kill_criteria:
   K4: if R2 dominance fails or curtailment exceeds 5% of days in development, fix it before stamping; no fixes after the test run
   K5: if more than 3 of the first 14 live days are missed, cut the live P arm and keep only the cheap baselines live
   nulls: published as nulls, with the MDE
+  outcome_on_validation:
+    K1: open (P is NOT BUILT)
+    K2: passed (weather cuts CRPS in DE-LU by 18% for A1 and 33% for A2)
+    K3: triggered for A2_WX (PI90 off by 13 pp); recalibration above
+    K4: deterministic arms passed (0 dominance or feasibility violations, 0 curtailed days); SP_COP PENDING
+    K5: open (first live delivery day 2026-12-16)
 
-test_command: TODO  # the single command that scores the test window and writes results/test_v1.parquet (stamped the same way)
+test_command: NOT BUILT  # the single command that scores the test window and writes results/test_v1.parquet (stamped the same way)
