@@ -1,0 +1,9 @@
+# Telegram alert when a unit fails (%i = the failed unit), started by OnFailure=eu-alert@%N.service.
+# Covers failures Python cannot report: the job never started, the lock timed out, the interpreter crashed.
+[Unit]
+Description=eu_power_desk alert: %i failed
+
+[Service]
+Type=oneshot
+User=ubuntu
+ExecStart=/bin/sh /home/ubuntu/eu_power_desk/deploy/alert.sh "eu_power_desk: %i FAILED on the server. Check: journalctl -u %i"

@@ -193,6 +193,20 @@ def test_alert_never_leaks_the_bot_token(monkeypatch, caplog):
     assert fake not in caplog.text and "bot***" in caplog.text
 
 
+@pytest.mark.parametrize("delivered", [True, False])
+def test_heartbeat_is_marked_only_when_it_reached_telegram(tmp_path, monkeypatch, delivered):
+    # deploy/alert.sh --check-heartbeat alerts at 16:00 unless the mark holds the Berlin date of a delivered heartbeat.
+    mark = tmp_path / "logs" / "last_heartbeat.txt"
+    monkeypatch.setattr(daily, "HEARTBEAT_MARK", mark)
+    monkeypatch.setattr(daily, "setup_logging", lambda name: LOG)
+    monkeypatch.setattr(daily, "now_utc", lambda: berlin_ts(D, 15, 33))
+    monkeypatch.setattr(daily, "score_job", lambda log: ([], "eu_power_desk heartbeat"))
+    monkeypatch.setattr(daily, "notify", lambda text, log: delivered)
+    monkeypatch.setattr("sys.argv", ["daily", "score"])
+    daily.main()
+    assert (mark.read_text().strip() == D.isoformat()) if delivered else not mark.exists()
+
+
 def test_first_seen_is_when_each_response_arrived(tmp_path, monkeypatch):
     # The API answers slowly: each zone's rows must carry the time its own response arrived, never earlier.
     monkeypatch.setattr(daily, "RAW_LIVE", tmp_path / "raw")

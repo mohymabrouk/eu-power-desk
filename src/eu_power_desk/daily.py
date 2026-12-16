@@ -20,6 +20,8 @@ A forecast counts only with a verified RFC 3161 token dated before 11:30 on D-1 
 Forecast files hold ENTSO-E-derived values: they stay private; only hashes, tokens and scores may be published.
 
 Alerts and the daily heartbeat go to Telegram (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID in .env), redacted.
+A heartbeat that reached Telegram is recorded in data/logs/last_heartbeat.txt; on the server, deploy/alert.sh
+alerts at 16:00 if it is missing and whenever a job's unit fails (even before Python starts).
 Run: uv run python -m eu_power_desk.daily JOB [--day YYYY-MM-DD]
 (forecast defaults to the first day whose 11:30 decision is still ahead; the other jobs to tomorrow)
 """
@@ -46,6 +48,7 @@ LIVE = DATA / "live"
 RAW_LIVE = DATA / "raw" / "entsoe_live"
 BACKFILL_PRICES = DATA / "entsoe" / "da_price.parquet"
 FCR_DE = DATA / "fcr" / "fcr_de_price.parquet"
+HEARTBEAT_MARK = DATA / "logs" / "last_heartbeat.txt"
 PRICE_COLS = ["zone", "delivery_date", "event_ts", "resolution_min", "price_eur_mwh", "available_ts"]
 LIVE_MODELS = {m: a0.MODELS[m] for m in a0.REFERENCES}  # the two reported floors
 CHRONOS = "A3_NOCOV"  # Chronos-2 zero-shot, price only: the variant that won on validation (no training, so no refits)
@@ -363,6 +366,12 @@ def heartbeat(dl: pd.DataFrame, scores_path: Path) -> str:
     return "\n".join(lines)
 
 
+def mark_heartbeat() -> None:
+    """Record the Berlin date of a heartbeat that reached Telegram (read by deploy/alert.sh --check-heartbeat)."""
+    HEARTBEAT_MARK.parent.mkdir(parents=True, exist_ok=True)
+    HEARTBEAT_MARK.write_text(berlin_now().date().isoformat() + "\n", encoding="utf-8")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="daily live jobs")
     p.add_argument("job", choices=["prices", "load", "fcr", "forecast", "score"])
@@ -393,7 +402,8 @@ def main() -> None:
         send(f"eu_power_desk {text}")
     if heartbeat_text:
         log.info("heartbeat:\n%s", heartbeat_text)
-        send(heartbeat_text)
+        if send(heartbeat_text):
+            mark_heartbeat()
 
 
 if __name__ == "__main__":

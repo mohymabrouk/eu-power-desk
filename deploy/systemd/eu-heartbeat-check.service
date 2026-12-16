@@ -1,0 +1,8 @@
+# Alerts on Telegram unless the daily heartbeat (score job, 15:32) reached Telegram (data/logs/last_heartbeat.txt).
+[Unit]
+Description=eu_power_desk: check that the daily heartbeat was sent
+
+[Service]
+Type=oneshot
+User=ubuntu
+ExecStart=/bin/sh /home/ubuntu/eu_power_desk/deploy/alert.sh --check-heartbeat

@@ -28,10 +28,15 @@ Live jobs on the server (Linux, one machine only: the decision log is append-onl
 
 ```bash
 sudo cp deploy/systemd/eu-* /etc/systemd/system/ && sudo systemctl daemon-reload
-sudo systemctl enable --now eu-fcr.timer eu-load.timer eu-forecast.timer eu-prices.timer eu-score.timer
+sudo systemctl enable --now eu-fcr.timer eu-load.timer eu-forecast.timer eu-prices.timer eu-score.timer \
+    eu-heartbeat-check.timer
 systemctl list-timers 'eu-*'                            # next runs
 journalctl -u 'eu-daily@*' --since today                # what ran
 ```
+
+Failures Python cannot report reach Telegram through `deploy/alert.sh`: a job unit that fails for any reason
+(the job never started, the lock timed out) starts `eu-alert@.service`, and a check at 16:00 alerts if the day's
+heartbeat did not go out. A dead server sends nothing; that needs an outside check.
 
 `prereg/v1.yaml` is the pre-registration template. It stays a draft until the validation work is done; the test
 window opens only after its OpenTimestamps proof is in a Bitcoin block.
@@ -43,7 +48,8 @@ window opens only after its OpenTimestamps proof is in a Bitcoin block.
 | `docs/` | Requirements and design notes (local only, git-ignored) |
 | `src/eu_power_desk/` | Code |
 | `prereg/` | Pre-registration (hypotheses, tests, kill criteria), stamped before the test run |
-| `deploy/systemd/` | Timers for the live jobs on the server |
+| `deploy/systemd/` | Timers for the live jobs on the server, failure alert, heartbeat check |
+| `deploy/alert.sh` | Telegram alert from outside Python (unit failures, missing heartbeat) |
 | `tests/` | Logic tests (run on every push) and data contracts (local only) |
 | `data/` | Downloaded and derived data (git-ignored) |
 

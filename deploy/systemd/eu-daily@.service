@@ -4,6 +4,8 @@
 Description=eu_power_desk daily job: %i
 Wants=network-online.target
 After=network-online.target
+# Telegram alert from outside Python if this unit fails for any reason (eu-alert@.service).
+OnFailure=eu-alert@%N.service
 
 [Service]
 Type=oneshot
