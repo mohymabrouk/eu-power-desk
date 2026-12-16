@@ -9,9 +9,11 @@ errors e = price - quantile; the day's quantiles are then moved so that they wou
 Then sorted, and clipped to the SDAC price limits of the day (a price cannot be outside them).
 
 Method and window are chosen once, on validation, on A2_WX: the lowest pooled CRPS among the settings whose pooled PI80
-and PI90 coverage is within 3 pp of nominal (hypothesis H4's tolerance); --select prints the table. The same setting
-is then applied to every arm, so no arm gets its own tuning. The first validation days learn from scoring.WARMUP.
-Limits: levels 1% and 99% rest on few independent days; a sudden regime change shows up only after it happened.
+and PI90 coverage is within 3 pp of nominal (hypothesis H4's tolerance); --select prints the table. Chosen: shift, 91
+days (CRPS 12.40 -> 12.19, PI80 0.64 -> 0.79, PI90 0.77 -> 0.90). The same setting is then applied to every arm, so no
+arm gets its own tuning; an arm whose raw bands already meet the 3 pp rule is used raw (A1, A1_WX, A3_NOCOV).
+The first validation days learn from scoring.WARMUP.
+Limits: 91 is the longest window tried (the warm-up has 122 days); levels 1% and 99% rest on few independent days; a sudden regime change shows up only after it happened.
 
 Run: uv run python -m eu_power_desk.recal --select    -> data/scores/recal_select.parquet
      uv run python -m eu_power_desk.recal             -> data/forecasts/recal_{warmup,validation}.parquet (models *_CAL)
@@ -33,7 +35,7 @@ from .scoring import G21, QCOLS
 
 METHODS = ("shift", "relative", "scale")
 WINDOWS = (28, 56, 91)
-METHOD, WINDOW = "relative", 56  # placeholder until --select has run
+METHOD, WINDOW = "shift", 91  # chosen with --select on 2026-12-16, before any test-window forecast
 MIN_DAYS = 21  # fewer past days than this: no calibrated forecast
 MIN_WIDTH = 1.0  # EUR/MWh, floor of the half-width used by `relative`
 FACTORS = np.round(np.arange(0.6, 3.01, 0.05), 2)
