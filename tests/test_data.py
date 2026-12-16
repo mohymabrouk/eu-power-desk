@@ -192,9 +192,6 @@ FORECAST_COLUMNS = ["model", "zone", "delivery_date", "event_ts", "issued_ts", "
 # Finding 2026-12-16: Chronos-2's q01 lies below the SDAC floor (-500 EUR/MWh) on 89 quarter-hours in October 2025
 # (A3 79, A3_NOCOV 10; q05 and up are inside); a3.py writes the model's quantiles unclipped. Strict: once a3 clips
 # (or the table is rebuilt clean) this XPASSes and fails, so the mark has to be removed.
-A3_BELOW_FLOOR = pytest.mark.xfail(strict=True, reason="A3 q01 below the SDAC price floor on 89 rows (a3 does not clip)")
-
-
 def forecast_table(name: str) -> pd.DataFrame:
     return table("forecasts", f"{name}.parquet")
 
@@ -275,14 +272,15 @@ def test_forecast_point_in_time(name):
     assert (got["inputs_available_max"] >= got["newest"]).all()
     assert (got["inputs_available_max"] == got["newest"])[~wx].all()
 
-    target = fc[["zone", "event_ts", "issued_ts"]].merge(prices, on=["zone", "event_ts"], how="left",
-                                                          validate="many_to_one")
+    target = fc[["zone", "event_ts", "issued_ts"]]
+    hourly = fc["delivery_date"] < entsoe.SDAC_15MIN  # one price per hour then, carried by the hour's first quarter
+    target = target.assign(event_ts=target["event_ts"].where(~hourly, target["event_ts"].dt.floor("h")))
+    target = target.merge(prices, on=["zone", "event_ts"], how="left", validate="many_to_one")
     assert target["available_ts"].notna().all()  # every forecast quarter-hour has a price to be scored on
     assert (target["available_ts"] > target["issued_ts"]).all()
 
 
-@pytest.mark.parametrize("name", [pytest.param(n, marks=A3_BELOW_FLOOR) if n == "a3_validation" else n
-                                  for n in FORECASTS])
+@pytest.mark.parametrize("name", FORECASTS)
 def test_forecast_quantiles_within_sdac_price_limits(name):
     """No quantile outside the harmonised SDAC clearing limits of its delivery day: the price cannot land there."""
     fc = forecast_table(name)

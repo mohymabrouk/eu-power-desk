@@ -125,7 +125,7 @@ def run(prices: pd.DataFrame, days: list[date], pipeline=None, model: str = "A3"
         out.append(fc)
         skipped += s
     out = [f for f in out if len(f)]
-    return (pd.concat(out, ignore_index=True) if out else pd.DataFrame()), skipped
+    return (scoring.clip_to_limits(pd.concat(out, ignore_index=True)) if out else pd.DataFrame()), skipped
 
 
 def main() -> None:

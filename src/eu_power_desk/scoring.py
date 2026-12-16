@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from . import stamp
+from . import entsoe, stamp
 from .calendars import day_hours
 from .common import ROOT
 
@@ -86,6 +86,16 @@ def check_quantiles(q) -> None:
         raise ValueError("quantiles contain NaN or inf")
     if (np.diff(q, axis=1) < 0).any():
         raise ValueError("quantiles cross (not non-decreasing in tau)")
+
+
+def clip_to_limits(fc: pd.DataFrame) -> pd.DataFrame:
+    """Quantiles cut to the SDAC clearing limits of their delivery day (every arm, live and backtest; decided 2026-12-16).
+
+    The price cannot land outside the limits, so cutting there can only lower the pinball loss."""
+    if fc.empty:
+        return fc
+    limits = fc["delivery_date"].map({d: entsoe.price_limits(d) for d in fc["delivery_date"].unique()})
+    return fc.assign(**fc[QCOLS].clip(limits.str[0], limits.str[1], axis=0))
 
 
 def pit_bins(y, q, taus=G21) -> pd.DataFrame:

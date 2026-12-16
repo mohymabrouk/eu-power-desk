@@ -143,7 +143,7 @@ def run(panel: pd.DataFrame, prices: pd.DataFrame, days: list[date], params: dic
     else:
         with ProcessPoolExecutor(max_workers=workers) as ex:
             results = list(ex.map(_zone_job, jobs))
-    fc = pd.concat([r[0] for r in results if len(r[0])], ignore_index=True)
+    fc = scoring.clip_to_limits(pd.concat([r[0] for r in results if len(r[0])], ignore_index=True))
     return fc, [s for r in results for s in r[1]]
 
 

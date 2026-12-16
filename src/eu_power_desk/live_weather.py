@@ -229,7 +229,7 @@ def forecast(d: date, run: dict, meta: dict, prices: pd.DataFrame) -> tuple[pd.D
             "inputs_available_max": used}), pd.DataFrame(q, columns=QCOLS, index=r.index)], axis=1))
     if not rows:
         raise RuntimeError("no zone has both a model and prices")
-    return pd.concat(rows, ignore_index=True), sorted(panel.loc[panel["p_d1"].isna(), "zone"].unique())
+    return scoring.clip_to_limits(pd.concat(rows, ignore_index=True)), sorted(panel.loc[panel["p_d1"].isna(), "zone"].unique())
 
 
 def calibrate(raw: pd.DataFrame, history: pd.DataFrame, prices: pd.DataFrame) -> pd.DataFrame:

@@ -86,7 +86,7 @@ def run(prices: pd.DataFrame, days: list[date], models: dict = MODELS) -> tuple[
                 rows.insert(4, "issued_ts", decision_ts(d))
                 rows.insert(5, "inputs_available_max", used)
                 out.append(rows)
-    return pd.concat(out, ignore_index=True), skipped
+    return scoring.clip_to_limits(pd.concat(out, ignore_index=True)), skipped
 
 
 def checks(fc: pd.DataFrame, prices: pd.DataFrame, days: list[date]) -> list[str]:

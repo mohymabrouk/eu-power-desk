@@ -263,3 +263,18 @@ def test_compare_is_dm_per_zone_plus_one_pooled_test():
     pooled = wide.groupby("delivery_date").mean()
     assert np.isclose(out.loc["POOLED", "skill"], 1 - pooled["NEW"].sum() / pooled["REF"].sum())
     assert np.isnan(out.loc["POOLED", "p_holm"]) and out.loc["POOLED", "T"] == len(days)
+
+
+def test_clip_to_limits_follows_the_day_and_never_raises_the_loss():
+    """Each day is cut at its own SDAC limits (floor -600 from 2026-05-29); a price inside the limits scores no worse."""
+    q = np.linspace(-900, 4300, len(scoring.QCOLS))
+    days = [date(2026, 5, 28), date(2026, 5, 29)]
+    fc = pd.DataFrame([q, q], columns=scoring.QCOLS).assign(delivery_date=days)
+    out = scoring.clip_to_limits(fc)
+    assert out["q01"].tolist() == [-500, -600] and out["q99"].tolist() == [4000, 4000]
+    assert (np.diff(out[scoring.QCOLS], axis=1) >= 0).all()
+    assert (out[["q25", "q50", "q75"]] == fc[["q25", "q50", "q75"]]).all().all()
+    for y in (-500.0, 0.0, 4000.0):
+        y = np.full(2, y)
+        assert (scoring.crps(y, out[scoring.QCOLS]) < scoring.crps(y, fc[scoring.QCOLS])).all()
+    assert scoring.clip_to_limits(pd.DataFrame()).empty

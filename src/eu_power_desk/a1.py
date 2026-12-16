@@ -325,7 +325,7 @@ def run(prices: pd.DataFrame, days: list[date], windows=WINDOWS, qra_window: int
     else:
         with ProcessPoolExecutor(max_workers=workers) as ex:
             results = list(ex.map(_zone_job, jobs))
-    fc = pd.concat([r[0] for r in results if len(r[0])], ignore_index=True)
+    fc = scoring.clip_to_limits(pd.concat([r[0] for r in results if len(r[0])], ignore_index=True))
     points = pd.concat([r[1] for r in results], ignore_index=True)
     return fc, points, [s for r in results for s in r[2]], {z: r[3] for z, r in zip(zones, results)}
 
