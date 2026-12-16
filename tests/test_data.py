@@ -550,3 +550,25 @@ def test_battery_summary_contract():
     assert (s.loc[s.index.str.startswith("DA-"), "fcr_share"] == 0).all()
     assert s.loc[s.index.str.contains("PTO-"), "crps_de_lu"].notna().all()
     assert set(battery.MODELS) == {a.removeprefix("PTO-") for a in s.index if a.startswith("PTO-")}
+
+
+def test_battery_regret_and_sensitivity_contract():
+    """R3 adds up in the means, day-ahead regret is never negative; in every grid cell PF is the best arm, and the main
+    cell agrees with the main backtest."""
+    r = table("scores", "battery_regret.parquet")
+    parts = r["da_regret_eur_mw_day"] + r["fcr_regret_eur_mw_day"]
+    assert (r["regret_eur_mw_day"] - parts).abs().max() <= 1e-6 and (r["da_regret_eur_mw_day"] >= -1e-6).all()
+    assert not r.duplicated(["arm", "month"]).any()
+
+    s = table("scores", "battery_sensitivity.parquet")
+    setting = ["c_deg", "n_cyc", "fcr_rule", "phi"]
+    assert not s.duplicated([*setting, "arm", "vs"]).any() and s["days"].nunique() == 1
+    level = s[s["vs"] == ""].pivot(index=setting, columns="arm", values="eur_mw_day")
+    assert len(level) == 15 and level.notna().all(axis=None)
+    assert (level.max(axis=1) == level["PF"]).all()
+    diff = s[s["vs"] != ""]
+    assert ((diff["ci_lo"] <= diff["eur_mw_day"]) & (diff["eur_mw_day"] <= diff["ci_hi"])).all()
+    main = level.loc[(10, 1.5, "de2026", 100)]
+    backtest = table("scores", "battery_validation_summary.parquet").set_index("arm")["eur_per_mw_day"]
+    shared = main.index.intersection(backtest.index)
+    assert {"PF", "FCR-MAX"} < set(shared) and np.allclose(main[shared], backtest[shared], atol=1e-6)

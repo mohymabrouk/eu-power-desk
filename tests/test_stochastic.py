@@ -456,3 +456,123 @@ def test_whole_run_on_synthetic_days(small, monkeypatch, tmp_path):
     assert table["scenarios"].tolist() == [4, 8] and table["pct_of_largest"].iloc[-1] == 100
     with pytest.raises(RuntimeError, match="pre-registration"):
         stochastic.main(["--arms", "X=M1", "--last", "2026-03-05"])
+
+
+# ---------------------------------------------------------------- regret split and sensitivities
+
+def test_what_enters_a_main_configuration_hash_is_pinned():
+    # Saved bids are found by this text (and the inputs): any change here orphans every bid solved so far.
+    assert stochastic.VERSION == 1 and stochastic.N_PATHS == 200
+    assert repr(Config()) == (
+        "Config(n_scen=50, n_levels=8, mip_gap=0.0001, time_limit=120.0, asset=Asset(p_mw=10.0, e_mwh=20.0, eta_c=0.95, "
+        "eta_d=0.95, soc_min=0.05, soc_max=0.95, soc_start=0.5, soc_end=0.5, c_deg=10.0, n_cyc=1.5), "
+        "rule=FcrRule(name='de2026', tau_h=0.3333333333333333, kappa=1.25))")
+
+
+def test_grid_is_the_specs_and_starts_with_the_main_configuration(small):
+    cells = stochastic.grid_configs()
+    assert cells[0] == Config() and repr(cells[0]) == repr(Config()) and len(cells) == len(set(cells)) == 14
+    main_rule = {(c.asset.c_deg, c.asset.n_cyc) for c in cells if c.rule.name == "de2026"}
+    assert main_rule == {(c, n) for c in (0, 10, 20, 30) for n in (1, 1.5, 2)}
+    other = [c for c in cells if c.rule.name != "de2026"]
+    assert [round(60 * c.rule.tau_h) for c in other] == [15, 35] and all(c.asset == Asset() for c in other)
+    prices, fcr, fc = small
+    keys = [stochastic.make_jobs(prices, fcr, fc, DAYS[:1], {"a": ("SP-COP-", "M1", "M2")}, c)[0][0]["key"] for c in cells]
+    assert len(set(keys)) == 14  # no configuration reuses another one's bids
+
+
+def test_weather_regression_bids_fcr_without_the_late_run():
+    # A1_WX reads the 00z run of D-1, public after 07:30: at the FCR decision its arm must use another forecast.
+    assert stochastic.ARMS["A1_WX"] == ("A1", "A1_WX") and stochastic.parse_arm("A1_WX") == ("A1_WX", ("A1", "A1_WX"))
+    assert stochastic.parse_arm("A0") == ("A0", ("A0", "A0"))
+
+
+@pytest.fixture
+def commands(small, monkeypatch, tmp_path):
+    """stochastic.main on the synthetic days: call it with extra arguments, returns the log lines."""
+    prices, fcr, fc = small
+    monkeypatch.setattr(battery, "OUT", tmp_path / "battery")
+    monkeypatch.setattr(stochastic, "DATA", tmp_path)
+    monkeypatch.setattr(battery, "load_market", lambda first, last: (prices, fcr))
+    monkeypatch.setattr(stochastic, "load_forecasts", lambda models, *a: fc[fc["model"].isin(models)])
+    monkeypatch.setattr(stochastic.scoring, "block_bootstrap_ci", lambda x, n: (np.min(x), np.max(x)))  # 2 days
+    logged = []
+    monkeypatch.setattr(stochastic, "setup_logging", lambda name: SimpleNamespace(
+        info=lambda text, *a: logged.append(text % a)))
+
+    def call(*extra):
+        stochastic.main(["--arms", "X=M1,M2", "Y=M2", "--scenarios", "8", "--first", str(DAYS[0]), "--last",
+                         str(DAYS[1]), *extra])
+        return logged
+    return call
+
+
+def test_regret_split_of_every_arm(commands, small, tmp_path):
+    prices, fcr, _ = small
+    lines = commands("--regret", "--sp-cop", "X")
+    split = pd.read_parquet(tmp_path / "battery" / "battery_regret_daily.parquet")
+    assert set(split["arm"]) == {"PTO-X", "PTO-Y", "SP-COP-X"} and len(split) == 6
+    assert (split["regret_eur"] - split["da_regret_eur"] - split["fcr_regret_eur"]).abs().max() <= 1e-6
+    assert (split["da_regret_eur"] >= -1e-6).all()
+    table = pd.read_parquet(tmp_path / "scores" / "battery_regret.parquet")
+    assert set(table["month"]) == {"all", "2025-12"} and any("regret split" in x for x in lines)
+
+    # the SP-COP terms by hand: its saved bid, and its DA stage solved again at PF's FCR MW
+    daily, _, _ = battery.run(prices, fcr, small[2], DAYS, pairs={"Y": ("M2", "M2")})
+    pf = daily[daily["arm"] == "PF"].set_index("delivery_date")
+    for d in DAYS:
+        bids = {a: json.loads(next((tmp_path / "bids" / a).glob(f"{d}_*.json")).read_text())
+                for a in ("SP-COP-X", "SP-COP-X@PF")}
+        assert bids["SP-COP-X@PF"]["r"] == [pf.loc[d, f"r_b{b}"] for b in range(6)]
+        assert [s["stage"] for s in bids["SP-COP-X@PF"]["stages"]] == ["DA"]
+        pnl = {a: stochastic.settle_bids([stochastic.read_bid(b)], prices, fcr, CFG)[0].loc[0, "pnl_eur"]
+               for a, b in bids.items()}
+        x = split[(split["arm"] == "SP-COP-X") & (split["delivery_date"] == d)].iloc[0]
+        assert x["da_regret_eur"] == pytest.approx(pf.loc[d, "pnl_eur"] - pnl["SP-COP-X@PF"], abs=1e-6)
+        assert x["fcr_regret_eur"] == pytest.approx(pnl["SP-COP-X@PF"] - pnl["SP-COP-X"], abs=1e-6)
+
+
+def test_second_stage_under_its_own_award_is_the_same_bid(small):
+    prices, fcr, fc = small
+    jobs, _ = stochastic.make_jobs(prices, fcr, fc, DAYS[:1], {"a": ("SP-COP-", "M1", "M2")}, CFG)
+    own = stochastic.solve_all(jobs, 1)[0]
+    again = stochastic.under_pf_commitment(jobs, {DAYS[0]: own["r"]})
+    other = stochastic.under_pf_commitment(jobs, {DAYS[0]: [0] * 6})
+    assert len({jobs[0]["key"], again[0]["key"], other[0]["key"]}) == 3 and again[0]["arm"] == "a@PF"
+    assert stochastic.solve_all(again, 1)[0]["da"] == own["da"]  # so the FCR term is 0 when the award is PF's
+    assert stochastic.under_pf_commitment(jobs, {}) == []
+
+
+def test_grid_command(commands, monkeypatch, tmp_path):
+    main_cfg = Config(n_scen=8)
+    monkeypatch.setattr(stochastic, "grid_configs", lambda n: [
+        main_cfg, replace(main_cfg, asset=Asset(c_deg=30.0)), replace(main_cfg, rule=settle.RULES["35min"])])
+    lines = commands("--grid", "--sp-cop", "X")
+    t = pd.read_parquet(tmp_path / "scores" / "battery_sensitivity.parquet")
+    setting = ["c_deg", "n_cyc", "fcr_rule", "phi"]
+    assert t[setting].drop_duplicates().to_numpy().tolist() == [
+        [10, 1.5, "de2026", 100], [10, 1.5, "de2026", 50], [30, 1.5, "de2026", 100], [10, 1.5, "35min", 100]]
+    level = t[t["vs"] == ""].set_index([*setting, "arm"])["eur_mw_day"].unstack("arm")
+    assert {"PF", "FCR-MAX", "PTO-X", "PTO-Y", "SP-COP-X"} <= set(level.columns)
+    diff = t[t["vs"] != ""].set_index([*setting, "arm", "vs"])["eur_mw_day"].unstack(["arm", "vs"])
+    for a, b in (("SP-COP-X", "PTO-X"), ("PTO-X", "PTO-Y"), ("PTO-Y", "FCR-MAX")):
+        assert np.allclose(diff[(a, b)], level[a] - level[b])
+    assert (level.max(axis=1) == level["PF"]).all() and np.allclose(t.loc[t["arm"] == "PF", "pct_of_pf"], 100)
+    base, low_phi, wear, reserve = (level.loc[k] for k in (
+        (10, 1.5, "de2026", 100), (10, 1.5, "de2026", 50), (30, 1.5, "de2026", 100), (10, 1.5, "35min", 100)))
+    assert (low_phi >= base - 1e-9).all() and wear["PF"] < base["PF"] and reserve["PF"] <= base["PF"] + 1e-6
+    assert any("does the order" in x for x in lines)
+    with pytest.raises(ValueError, match="no forecasts of"):  # a misspelt arm stops the run before anything is solved
+        commands("--grid", "--arms", "X=M1", "M9")
+    with pytest.raises(SystemExit):
+        commands("--grid", "--sp-cop", "Z")
+
+
+def test_order_changes_finds_reversed_pairs_only():
+    rows = [(10, "a", "b", 5, 1, 9), (10, "a", "c", 1, -2, 4), (10, "b", "c", -4, -6, -2),
+            (30, "a", "b", -3, -5, -1), (30, "a", "c", -1, -3, 1), (30, "b", "c", -1, -3, 1)]
+    t = pd.DataFrame(rows, columns=["c_deg", "arm", "vs", "eur_mw_day", "ci_lo", "ci_hi"]).assign(
+        n_cyc=1.5, fcr_rule="de2026", phi=100)
+    x = stochastic.order_changes(t)
+    assert x[["c_deg", "arm", "vs", "clear"]].to_numpy().tolist() == [[30, "a", "b", True], [30, "a", "c", False]]
+    assert x["eur_mw_day_main"].tolist() == [5, 1]

@@ -473,6 +473,50 @@ def test_forecast_pairs_use_each_forecast_at_its_own_decision():
         battery.run(prices, fcr, fc, days, pairs={"X": ("M2", "M2")})
 
 
+def test_regret_split_adds_up_and_holds_pf_commitment():
+    # R3: PF - arm = [PF - arm under PF's FCR MW] + [arm under PF's FCR MW - arm], every day, incl. a 100-quarter-hour one
+    days = [date(2025, 10, 26), date(2025, 12, 1), date(2025, 12, 2)]
+    prices, fcr, fc = synthetic_inputs(days)
+    plain, _, _ = battery.run(prices, fcr, fc, days)
+    daily, _, _ = battery.run(prices, fcr, fc, days, at_pf=True)
+    extra = daily["arm"].str.endswith(battery.AT_PF)
+    assert set(daily.loc[extra, "arm"]) == {"PTO-M1@PF", "PTO-M2@PF"} and (daily["status"] == "ok").all()
+    timing = ["solve_s", "build_s"]
+    pd.testing.assert_frame_equal(daily[~extra].drop(columns=timing).reset_index(drop=True), plain.drop(columns=timing))
+    r = daily.set_index(["arm", "delivery_date"])[[f"r_b{b}" for b in range(6)]]
+    assert all(r.loc[f"PTO-{m}@PF"].equals(r.loc["PF"]) for m in ("M1", "M2"))
+    assert not r.loc["PTO-M2"].equals(r.loc["PF"])  # else the second term would be 0 by construction
+
+    split = battery.regret_split(daily, days).set_index(["arm", "delivery_date"])
+    pnl = daily.set_index(["arm", "delivery_date"])["pnl_eur"]
+    assert len(split) == 6
+    for (arm, d), x in split.iterrows():
+        assert abs(x["da_regret_eur"] + x["fcr_regret_eur"] - (pnl["PF", d] - pnl[arm, d])) <= 1e-6
+        assert x["da_regret_eur"] == pytest.approx(pnl["PF", d] - pnl[f"{arm}@PF", d], abs=1e-6)
+        assert x["da_regret_eur"] >= -1e-6 and x["regret_eur"] >= -1e-6  # R2 holds for the middle term too
+    table = battery.regret_summary(split.reset_index(), 10).set_index(["arm", "month"])
+    assert table.loc[("PTO-M1", "all"), "regret_eur_mw_day"] == pytest.approx(split.loc["PTO-M1", "regret_eur"].mean() / 10)
+    assert table.loc[("PTO-M1", "2025-12"), "days"] == 2 and table.loc[("PTO-M1", "2025-10"), "days"] == 1
+
+    wrong = daily.copy()  # a middle term that did not hold PF's commitment must not pass
+    wrong.loc[wrong["arm"] == "PTO-M1@PF", "fcr_eur"] += 0.01
+    with pytest.raises(RuntimeError, match="R3"):
+        battery.regret_split(wrong, days)
+
+
+def test_perfect_forecast_has_no_regret():
+    days = [date(2025, 12, 1)]
+    prices, fcr, fc = synthetic_inputs(days, models=("M1",))
+    fc["q50"] = prices["price_eur_mwh"].to_numpy()
+    last = fcr["delivery_date"] == days[0]
+    for i in range(35):  # FCR prices the same every day, so their 28-day mean is the truth as well
+        fcr.loc[fcr["delivery_date"] == days[0] - timedelta(days=i + 1), "settlement_price_eur_mw"] = fcr.loc[
+            last, "settlement_price_eur_mw"].to_numpy()
+    daily, _, _ = battery.run(prices, fcr, fc, days, at_pf=True)
+    split = battery.regret_split(daily, days)
+    assert split[["regret_eur", "da_regret_eur", "fcr_regret_eur"]].abs().to_numpy().max() <= 1e-5
+
+
 def test_day_without_prices_drops_out_for_every_arm():
     days = [date(2025, 12, 1), date(2025, 12, 2)]
     prices, fcr, fc = synthetic_inputs(days)

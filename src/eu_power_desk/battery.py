@@ -28,6 +28,7 @@ Arms (all settled by settle.py on realised prices, per day, every day starting a
              also takes X as a pair (stage-1 forecast, stage-2 forecast), for weather models whose newer run is out
              only before the DA decision.
   DA-PTO-X   stage 2 with r = 0 (deterministic analogue of the spec's DA-only arm).
+  PTO-X@PF   only with at_pf: stage 2 of PTO-X under PF's FCR MW, the middle term of the regret split R3 (regret_split).
 FCR price forecast pi_bar_b (spec section 3): mean German settlement price of the same block over the last 28 delivery
 days whose results were public strictly before the FCR decision (D-1's results: 08:30 on D-2, a few days 14:30).
 The DA forecasts are the validation tables in data/forecasts/; a stage uses a forecast only if all its inputs were
@@ -36,6 +37,7 @@ public before that stage's decision (here even the FCR one: their newest input i
 Checks (spec sections 4, 5): R1 identity settle(PF) == PF objective (1e-6 EUR), the same identity for every optimiser
 artefact on the prices it was optimised on (ex ante), R2 PF dominance on every day, the feasibility checker on every
 artefact, curtailment (0 for schedules).
+The regret split and the sensitivity grid are commands of stochastic.py (--regret, --grid): they cover its arms too.
 
 Run: uv run python -m eu_power_desk.battery [--fcr-rule de2026] [--c-deg 10] [--n-cyc 1.5]
 Writes data/battery/battery_validation_{daily,ledger}.parquet (private: ENTSO-E and FCR derived),
@@ -69,6 +71,7 @@ FORECASTS = {"a0_validation": ["A0", "A0_EPF"], "a1_validation": ["A1"], "a2_val
              "a3_validation": ["A3", "A3_NOCOV"]}
 MODELS = [m for ms in FORECASTS.values() for m in ms]
 EPS = 1e-6  # EUR: R1 identity and PF-dominance tolerance (spec)
+AT_PF = "@PF"  # suffix of an arm whose day-ahead stage is run again under PF's FCR commitment (R3)
 OUT = DATA / "battery"
 STATUS = {0: "optimal", 1: "time_limit", 2: "infeasible", 3: "unbounded", 4: "error"}
 
@@ -220,13 +223,15 @@ def check_inputs(name: str, d: date, stage: str, newest: pd.Timestamp) -> None:
 # ---------------------------------------------------------------- backtest
 
 def run(prices: pd.DataFrame, fcr: pd.DataFrame, forecasts: pd.DataFrame, days: list[date],
-        asset: Asset = Asset(), rule: FcrRule = RULES[DEFAULT_RULE], pairs: dict[str, tuple[str, str]] | None = None):
+        asset: Asset = Asset(), rule: FcrRule = RULES[DEFAULT_RULE], pairs: dict[str, tuple[str, str]] | None = None,
+        at_pf: bool = False):
     """Every arm on every day, settled on realised data.
 
     prices: realised DA rows of the zone (event_ts, resolution_min, price_eur_mwh); fcr: German FCR rows
     (delivery_date, block_start_ts, block_end_ts, settlement_price_eur_mw, available_ts) incl. history before the
     first day; forecasts: model, delivery_date, event_ts, inputs_available_max, q50; pairs: arm suffix -> (forecast
-    model at the FCR decision, forecast model at the DA decision), default every model with itself.
+    model at the FCR decision, forecast model at the DA decision), default every model with itself; at_pf: also run the
+    PTO-X@PF arms (they know PF's FCR MW, so they are a diagnostic, not a strategy).
     Returns (daily results, ledger, solves)."""
     scoring.assert_test_locked(days)
     if pairs is None:
@@ -237,6 +242,8 @@ def run(prices: pd.DataFrame, fcr: pd.DataFrame, forecasts: pd.DataFrame, days: 
     fc = {(m, d): g.sort_values("event_ts") for (m, d), g in forecasts.groupby(["model", "delivery_date"])}
     fcr_day = {d: g.sort_values("block_start_ts") for d, g in fcr.groupby("delivery_date")}
     arms = ["PF", "DA-PF", "FCR-MAX", *(f"{p}{m}" for p in ("PTO-", "DA-PTO-") for m in pairs)]
+    if at_pf:
+        arms += [f"PTO-{m}{AT_PF}" for m in pairs]
     rows, ledgers, solves = [], [], []
 
     def solve(arm, d, stage, lam, block, pi, r_fixed=None) -> Solution:
@@ -272,6 +279,7 @@ def run(prices: pd.DataFrame, fcr: pd.DataFrame, forecasts: pd.DataFrame, days: 
         if list(fday["block_start_ts"]) != starts:
             raise RuntimeError(f"{d}: FCR blocks in the data do not start at Berlin 00, 04, ..., 20")
         pi = fday["settlement_price_eur_mw"].to_numpy(dtype=float)
+        r_pf = None
 
         for arm, stage, r_fixed in (("PF", "joint", None), ("DA-PF", "da", np.zeros(N_BLOCKS))):
             s = solve(arm, d, stage, lam, block, pi, r_fixed)
@@ -280,6 +288,8 @@ def run(prices: pd.DataFrame, fcr: pd.DataFrame, forecasts: pd.DataFrame, days: 
                 continue
             bid = to_bid(d, ts, starts, s)
             record(arm, d, bid, lam, fday, [s], _identity(bid, lam, ts, fday, pi, s, asset, rule))
+            if arm == "PF":
+                r_pf = s.r
 
         r_rule = np.full(N_BLOCKS, rule.r_max(asset.p_mw))
         record("FCR-MAX", d, schedule_bid(d, starts, r_rule, [], [], []), lam, fday, [])
@@ -292,6 +302,8 @@ def run(prices: pd.DataFrame, fcr: pd.DataFrame, forecasts: pd.DataFrame, days: 
             if not ok or fcr_hat is None:
                 failed(f"PTO-{m}", d, "no_forecast")
                 failed(f"DA-PTO-{m}", d, "no_forecast")
+                if at_pf:
+                    failed(f"PTO-{m}{AT_PF}", d, "no_forecast")
                 continue
             lam_hat1, lam_hat = (g["q50"].to_numpy(dtype=float) for g in (g1, g2))
             pi_hat, fcr_avail = fcr_hat
@@ -312,13 +324,17 @@ def run(prices: pd.DataFrame, fcr: pd.DataFrame, forecasts: pd.DataFrame, days: 
                     bid = to_bid(d, ts, starts, s2)
                     record(f"PTO-{m}", d, bid, lam, fday, [s1, s2],
                            _identity(bid, lam_hat, ts, fday, pi_hat, s2, asset, rule), extra)
-            s = solve(f"DA-PTO-{m}", d, "da", lam_hat, block, pi_hat, np.zeros(N_BLOCKS))
-            if s.status != "optimal":
-                failed(f"DA-PTO-{m}", d, s.status)
-                continue
-            bid = to_bid(d, ts, starts, s)
-            record(f"DA-PTO-{m}", d, bid, lam, fday, [s],
-                   _identity(bid, lam_hat, ts, fday, pi_hat, s, asset, rule), extra)
+            given = [(f"DA-PTO-{m}", np.zeros(N_BLOCKS)), *([(f"PTO-{m}{AT_PF}", r_pf)] if at_pf else [])]
+            for arm, r_given in given:  # stage 2 alone, under FCR MW the arm did not choose
+                if r_given is None:
+                    failed(arm, d, "no_pf")
+                    continue
+                s = solve(arm, d, "da", lam_hat, block, pi_hat, r_given)
+                if s.status != "optimal":
+                    failed(arm, d, s.status)
+                    continue
+                bid = to_bid(d, ts, starts, s)
+                record(arm, d, bid, lam, fday, [s], _identity(bid, lam_hat, ts, fday, pi_hat, s, asset, rule), extra)
 
     daily = pd.DataFrame(rows)
     pf = daily.loc[daily["arm"] == "PF"].set_index("delivery_date")["pnl_eur"]
@@ -332,6 +348,35 @@ def common_days(daily: pd.DataFrame) -> list[date]:
     """Days on which every arm was solved and settled: all arms are scored on these only."""
     per_day = daily[daily["status"] == "ok"].groupby("delivery_date")["arm"].nunique()
     return sorted(per_day[per_day == daily["arm"].nunique()].index)
+
+
+def regret_split(daily: pd.DataFrame, common: list[date]) -> pd.DataFrame:
+    """R3 in EUR per arm and common day, for every arm that also ran as arm@PF:
+      PF - arm  =  [PF - arm@PF]  +  [arm@PF - arm]  =  day-ahead-forecast regret  +  FCR-commitment regret.
+    The first bracket is taken from the cash outside FCR only, so the split adds up only if arm@PF really held PF's FCR
+    MW (checked to EPS on every day). It is never negative; the second one can be, on a day when PF's commitment does
+    not suit the arm's own day-ahead schedule."""
+    c = daily[daily["delivery_date"].isin(common)]
+    pnl, fcr = (c.pivot(index="delivery_date", columns="arm", values=v) for v in ("pnl_eur", "fcr_eur"))
+    rest = pnl - fcr
+    arms = [a for a in c["arm"].unique() if f"{a}{AT_PF}" in pnl]
+    out = pd.concat([pd.DataFrame({
+        "arm": a, "regret_eur": pnl["PF"] - pnl[a], "da_regret_eur": rest["PF"] - rest[f"{a}{AT_PF}"],
+        "fcr_regret_eur": pnl[f"{a}{AT_PF}"] - pnl[a]}) for a in arms]).reset_index()
+    error = (out["regret_eur"] - out["da_regret_eur"] - out["fcr_regret_eur"]).abs().max()
+    if not error <= EPS:
+        raise RuntimeError(f"R3: the regret split is off by {error:.3g} EUR on some day")
+    return out
+
+
+def regret_summary(split: pd.DataFrame, p_mw: float) -> pd.DataFrame:
+    """Mean regret per arm in EUR/MW/day, over all days (month = "all") and per delivery month."""
+    month = pd.to_datetime(split["delivery_date"]).dt.strftime("%Y-%m")
+    both = pd.concat([split.assign(month="all"), split.assign(month=month)])
+    cols = ["regret_eur", "da_regret_eur", "fcr_regret_eur"]
+    g = both.groupby(["arm", "month"], sort=False)
+    out = (g[cols].mean() / p_mw).rename(columns=lambda c: c.replace("_eur", "_eur_mw_day"))
+    return out.assign(days=g.size(), fcr_share=out["fcr_regret_eur_mw_day"] / out["regret_eur_mw_day"]).reset_index()
 
 
 def summarise(daily: pd.DataFrame, crps: pd.Series, asset: Asset, common: list[date],

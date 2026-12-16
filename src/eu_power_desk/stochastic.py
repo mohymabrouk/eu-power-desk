@@ -42,11 +42,19 @@ If a solve has no solution within the time limit, or a gap above 1%, the determi
 Each arm-day's bid is one JSON in data/battery/bids/<arm>/, named by day and a hash of its inputs and settings: a rerun
 solves only what is missing or changed. settle.py then settles all bids on realised prices; it sees nothing else.
 
+Two more commands describe the result, for battery.py's arms on any pair of forecasts and for SP-COP on the pairs named
+in --sp-cop (none by default: they cost more, see --every):
+  --regret  R3: PF minus arm = day-ahead-forecast regret + FCR-commitment regret, per day and month; the middle term is
+            the arm's stage 2 run again under PF's FCR MW (battery.regret_split).
+  --grid    the spec's sensitivities around the main configuration: wear x cycle cap, FCR reserve of 15 / 35 min, phi 50.
+            It shows how far the results depend on these settings; it is not for choosing them.
+
 Run: uv run python -m eu_power_desk.stochastic [--arms A2_WX A1 NAME=STAGE1,STAGE2] [--scenarios 50] [--workers 5]
-     [--first D] [--last D] [--every N] [--study]
+     [--first D] [--last D] [--every N] [--study | --regret | --grid] [--sp-cop A2_WX A1]
 Writes data/battery/stochastic_{daily,ledger}.parquet (private: ENTSO-E and FCR derived) and
-data/scores/stochastic_{summary,differences,kendall}.parquet (--study: stochastic_study.parquet); REPORT in
-data/logs/stochastic.log. Validation window only.
+data/scores/stochastic_{summary,differences,kendall}.parquet (--study: stochastic_study.parquet; --regret:
+data/battery/battery_regret_daily.parquet, data/scores/battery_regret.parquet; --grid:
+data/scores/battery_sensitivity.parquet); REPORT in data/logs/stochastic.log. Validation window only.
 """
 
 from __future__ import annotations
@@ -57,8 +65,9 @@ import json
 import multiprocessing
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
+from itertools import combinations
 
 import numpy as np
 import pandas as pd
@@ -69,7 +78,7 @@ from scipy.stats import norm
 from sklearn.covariance import ledoit_wolf
 
 from . import battery, scoring
-from .battery import EPS, N_BLOCKS, STATUS, ZONE, block_starts, blocks_of, check_inputs
+from .battery import AT_PF, EPS, N_BLOCKS, STATUS, ZONE, block_starts, blocks_of, check_inputs
 from .common import DATA, berlin_ts, setup_logging, write_bytes_atomic, write_parquet
 from .features import decision_ts, slots, target_index, to_quarter_hours
 from .scoring import G21, QCOLS
@@ -81,6 +90,7 @@ ARMS = {  # name -> (forecast at the FCR decision, forecast at the DA decision);
     "A2_WX": ("A2_WX_FCR_CAL", "A2_WX_CAL"),
     "A1": ("A1", "A1"),
     "A3_NOCOV": ("A3_NOCOV", "A3_NOCOV"),
+    "A1_WX": ("A1", "A1_WX"),  # its 00z run is out only after the FCR decision: the same regression without weather there
 }
 FAMILIES = {"SP-COP-": (True, True), "SP-IND-": (False, True), "DA-COP-": (True, False)}  # (copula, offers FCR)
 BIDS = battery.OUT / "bids"
@@ -92,6 +102,7 @@ MAX_GAP = 0.01  # above this the solution is not used
 EPS_MW = 1e-6
 CENT = 0.01  # price step of SDAC
 H1_QH = 8  # quarter-hours H1 charges, and discharges
+WEAR, CYCLES, TAU_RULES, LOW_PHI = (0.0, 10.0, 20.0, 30.0), (1.0, 1.5, 2.0), ("15min", "35min"), 50.0  # --grid
 
 
 @dataclass(frozen=True)
@@ -384,7 +395,7 @@ def solve_job(job: dict) -> dict:
     d, cfg, pi = job["day"], job["cfg"], job["pi"]
     ts, starts = target_index(d), block_starts(d)
     block, slot = blocks_of(ts), slots(ts)
-    r, log = np.zeros(N_BLOCKS, dtype=int), []
+    r, log = np.asarray(job.get("r", np.zeros(N_BLOCKS)), dtype=int), []  # FCR MW given to a job without stage 1
     for s in job["stages"]:
         began = time.perf_counter()
         corr = np.eye(96) if s["z"] is None else correlation(s["z"])
@@ -520,14 +531,15 @@ def deterministic(args) -> tuple[pd.DataFrame, pd.DataFrame]:
 def parse_arm(text: str) -> tuple[str, tuple[str, str]]:
     name, sep, pair = text.partition("=")
     if not sep:
-        return name, ARMS[name]
+        return name, ARMS.get(name, (name, name))
     first, _, second = pair.partition(",")
     return name, (first, second or first)
 
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description="Stochastic DE-LU battery bids on the validation window")
-    ap.add_argument("--arms", nargs="+", default=list(ARMS), help=f"{', '.join(ARMS)} or NAME=STAGE1[,STAGE2]")
+    ap.add_argument("--arms", nargs="+", help=f"{', '.join(ARMS)} (the default), a forecast model, or "
+                                              "NAME=STAGE1[,STAGE2]; --regret and --grid add battery.py's models")
     ap.add_argument("--ablations", nargs="*", help="arms that also run SP-IND and DA-COP (default: the first arm)")
     ap.add_argument("--forecasts", nargs="+", help="tables in data/forecasts (default: all)")
     ap.add_argument("--scenarios", type=int, default=Config.n_scen)
@@ -535,11 +547,18 @@ def main(argv=None) -> None:
     ap.add_argument("--first", type=date.fromisoformat, default=scoring.VALIDATION[0])
     ap.add_argument("--last", type=date.fromisoformat, default=scoring.VALIDATION[1])
     ap.add_argument("--every", type=int, help="every n-th day only (default 1; 5 with --study)")
-    ap.add_argument("--study", action="store_true", help=f"SP-COP of the first arm with S in {STUDY}")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--study", action="store_true", help=f"SP-COP of the first arm with S in {STUDY}")
+    mode.add_argument("--regret", action="store_true", help="split the gap to PF into day-ahead and FCR regret")
+    mode.add_argument("--grid", action="store_true", help="wear, cycle cap, FCR rule and imbalance price")
+    ap.add_argument("--sp-cop", nargs="*", default=[], help="with --regret / --grid: arms that also run SP-COP")
     ap.add_argument("--out", default="stochastic", help="prefix of the output tables")
     args = ap.parse_args(argv)
     log = setup_logging("stochastic")
-    pairs = dict(parse_arm(a) for a in args.arms)
+    default = [*ARMS, *(m for m in battery.MODELS if m not in ARMS and (args.regret or args.grid))]
+    pairs = dict(parse_arm(a) for a in args.arms or default)
+    if not set(args.sp_cop) <= set(pairs):
+        ap.error(f"--sp-cop {args.sp_cop}: not all of them are in --arms {list(pairs)}")
     main_arm = next(iter(pairs))
     days = scoring.days_between(args.first, args.last)[::args.every or (5 if args.study else 1)]
     scoring.assert_test_locked(days)
@@ -548,6 +567,11 @@ def main(argv=None) -> None:
     pd.set_option("display.width", 250, "display.max_columns", 50)
     if args.study:
         study(prices, fcr, forecasts, days, main_arm, pairs[main_arm], args, log)
+        return
+    if args.regret or args.grid:
+        if missing := {m for p in pairs.values() for m in p} - set(forecasts["model"]):
+            raise ValueError(f"no forecasts of {sorted(missing)}")
+        (regret if args.regret else grid)(prices, fcr, forecasts, days, pairs, args, log)
         return
 
     cfg = Config(n_scen=args.scenarios)
@@ -680,6 +704,146 @@ def study(prices, fcr, forecasts, days, name: str, pair: tuple[str, str], args, 
              "95%% block bootstrap over the sampled days:\n%s", arm, len(days), days[0], days[-1], args.every or 5,
              STUDY[-1], out.round(3).to_string(index=False))
     log.info("REPORT smallest S within 0.5%% of S = %d (spec rule): %s", STUDY[-1], near.min() if len(near) else "none")
+
+
+# ---------------------------------------------------------------- regret split and sensitivities
+
+def under_pf_commitment(jobs: list[dict], r_pf: dict[date, list[int]]) -> list[dict]:
+    """The second stage of each job alone, with PF's FCR MW instead of its own award (arm@PF of the regret split)."""
+    out = []
+    for j in jobs:
+        if j["day"] in r_pf:
+            r = r_pf[j["day"]]
+            key = hashlib.sha256(repr((j["key"], AT_PF, r)).encode()).hexdigest()[:16]
+            out.append({**j, "arm": j["arm"] + AT_PF, "stages": j["stages"][1:], "r": r, "key": key})
+    return out
+
+
+def run_arms(prices, fcr, forecasts, days, pairs, sp_cop: list[str], cfg: Config, workers: int, log,
+             at_pf: bool = False) -> pd.DataFrame:
+    """battery.py's arms on every pair and SP-COP on those named, settled; raises if a check fails."""
+    medians = forecasts.loc[forecasts["delivery_date"].isin(days),
+                            ["model", "delivery_date", "event_ts", "inputs_available_max", "q50"]]
+    n = max(workers, 1)
+    det = pd.concat([x for x, _ in parallel(deterministic, [
+        (prices, fcr, medians, days[i::n], cfg.asset, cfg.rule, pairs, at_pf) for i in range(n) if days[i::n]], workers)])
+    jobs, skipped = make_jobs(prices, fcr, forecasts, days, {f"SP-COP-{x}": ("SP-COP-", *pairs[x]) for x in sp_cop}, cfg)
+    if at_pf:
+        pf = det[(det["arm"] == "PF") & (det["status"] == "ok")]
+        mw = pf[[f"r_b{b}" for b in range(N_BLOCKS)]].astype(int).to_numpy().tolist()
+        jobs += under_pf_commitment(jobs, dict(zip(pf["delivery_date"], mw)))
+    bids = solve_all(jobs, workers, log)
+    curves, _ = settle_bids([read_bid(a) for a in bids], prices, fcr, cfg)
+    daily = pd.concat([det, curves, pd.DataFrame(skipped)], ignore_index=True)
+
+    ok = daily[daily["status"] == "ok"]
+    excess = (ok["pnl_eur"] - ok["delivery_date"].map(ok[ok["arm"] == "PF"].set_index("delivery_date")["pnl_eur"])).max()
+    limit = np.where(ok["arm"].str.startswith("SP-COP-"), 1e-4, EPS)
+    bad = [p for p, hit in (("identity", (ok["identity_err_eur"] > limit).any()), ("PF dominance", excess > EPS),
+                            ("schedules", (ok.loc[~ok["arm"].str.startswith("SP-COP-"), "violations"] != "").any()),
+                            ("delivered schedule", (ok["violations_delivered"] != "").any()),
+                            ("scenario feasibility", any(a["scenarios_infeasible"] for a in bids))) if hit]
+    if bad:
+        raise SystemExit("battery checks failed: " + ", ".join(bad))
+    solves = solver_log(bids)
+    log.info("REPORT checks passed (identity max %.2g EUR, PF dominance, feasibility, all must hold); arm-days not "
+             "solved: %d; SP-COP stages %d, not proven optimal %d, fallback %d", ok["identity_err_eur"].max(),
+             (daily["status"] != "ok").sum(), len(solves), (solves["status"] != "optimal").sum() if bids else 0,
+             solves["fallback"].sum() if bids else 0)
+    return daily
+
+
+def regret(prices, fcr, forecasts, days, pairs, args, log) -> None:
+    """R3 in the main configuration: per day (private) and as means per arm, overall and per month."""
+    cfg = Config(n_scen=args.scenarios)
+    daily = run_arms(prices, fcr, forecasts, days, pairs, args.sp_cop, cfg, args.workers, log, at_pf=True)
+    common = battery.common_days(daily)
+    split = battery.regret_split(daily, common)
+    table = battery.regret_summary(split, cfg.asset.p_mw)
+    write_parquet(split, battery.OUT / "battery_regret_daily.parquet")
+    write_parquet(table, DATA / "scores" / "battery_regret.parquet")
+    log.info("REPORT regret split R3, %d common days %s .. %s (every %d), main configuration, EUR/MW/day: PF - arm = "
+             "day-ahead-forecast regret (PF - arm under PF's FCR MW) + FCR-commitment regret (the rest); adds up to "
+             "%g EUR on every day:\n%s", len(common), days[0], days[-1], args.every or 1, EPS,
+             table[table["month"] == "all"].drop(columns="month").round(3).to_string(index=False))
+    for part in ("da", "fcr"):
+        log.info("REPORT %s regret per month, EUR/MW/day:\n%s", part, table.pivot(
+            index="arm", columns="month", values=f"{part}_regret_eur_mw_day").round(2).to_string())
+
+
+def grid_configs(n_scen: int = Config.n_scen) -> list[Config]:
+    """The main configuration first, then wear x cycle cap, then the other FCR reserves at the main wear and cap."""
+    main_cfg = Config(n_scen=n_scen)
+    cells = [replace(main_cfg, asset=replace(main_cfg.asset, c_deg=c, n_cyc=n)) for c in WEAR for n in CYCLES]
+    cells += [replace(main_cfg, rule=RULES[r]) for r in TAU_RULES]
+    return [main_cfg, *(c for c in cells if c != main_cfg)]
+
+
+def sensitivity(daily: pd.DataFrame, common: list[date], tests: list[tuple[str, str]], cfg: Config,
+                phi: float) -> pd.DataFrame:
+    """One configuration as rows (arm, vs): vs = "" is the arm's own P&L, else its difference to vs with a 95% CI."""
+    c = daily[daily["delivery_date"].isin(common)]
+    c = c.assign(pnl_eur=c["pnl_eur"] + (PHI - phi) * c["curtailed_mwh"])
+    level = c.groupby("arm", sort=False)["pnl_eur"].mean() / cfg.asset.p_mw
+    out = pd.DataFrame({"arm": level.index, "vs": "", "days": len(common), "eur_mw_day": level.to_numpy(),
+                        "pct_of_pf": 100 * level.to_numpy() / level["PF"]})
+    if tests:
+        diff = differences(c, common, tests, cfg.asset.p_mw).rename(
+            columns={"a": "arm", "b": "vs", "diff_eur_mw_day": "eur_mw_day"})
+        out = pd.concat([out, diff[["arm", "vs", "days", "eur_mw_day", "ci_lo", "ci_hi"]]], ignore_index=True)
+    setting = {"c_deg": cfg.asset.c_deg, "n_cyc": cfg.asset.n_cyc, "fcr_rule": cfg.rule.name, "phi": phi}
+    return pd.DataFrame(setting, index=out.index).join(out)
+
+
+def order_changes(table: pd.DataFrame) -> pd.DataFrame:
+    """Pairs of arms whose order is the reverse of the one in the main configuration (the table's first rows). clear: the
+    95% CI here excludes 0, so it is more than two tied arms changing places."""
+    diff, setting = table[table["vs"] != ""], ["c_deg", "n_cyc", "fcr_rule", "phi"]
+    main_rows = (diff[setting] == diff[setting].iloc[0]).all(axis=1)
+    ref = diff[main_rows].set_index(["arm", "vs"])[["eur_mw_day", "ci_lo", "ci_hi"]].add_suffix("_main")
+    x = diff.join(ref, on=["arm", "vs"])
+    return x[x["eur_mw_day"] * x["eur_mw_day_main"] < 0].assign(clear=lambda y: y["ci_lo"] * y["ci_hi"] > 0)
+
+
+def grid(prices, fcr, forecasts, days, pairs, args, log) -> None:
+    """Every configuration on the same days: P&L, share of PF, and the differences between all arms that may offer FCR."""
+    main_arm, done = next(iter(pairs)), []
+    for cfg in grid_configs(args.scenarios):
+        began = time.perf_counter()
+        daily = run_arms(prices, fcr, forecasts, days, pairs, args.sp_cop, cfg, args.workers, log)
+        done.append((cfg, daily, PHI))
+        if len(done) == 1:
+            done.append((cfg, daily, LOW_PHI))  # phi only prices what is curtailed: no bid changes
+        log.info("REPORT wear %g EUR/MWh, %g cycles/day, FCR rule %s: %.0f s", cfg.asset.c_deg, cfg.asset.n_cyc,
+                 cfg.rule.name, time.perf_counter() - began)
+    common = sorted(set.intersection(*(set(battery.common_days(daily)) for _, daily, _ in done)))
+    arms = [*(f"SP-COP-{x}" for x in args.sp_cop), *(f"PTO-{x}" for x in pairs), "FCR-MAX"]
+    tests = list(combinations(arms, 2))  # the arm listed first minus the other
+    table = pd.concat([sensitivity(daily, common, tests, cfg, phi) for cfg, daily, phi in done], ignore_index=True)
+    write_parquet(table, DATA / "scores" / "battery_sensitivity.parquet")
+
+    t = table.assign(setting=[f"{c:g}/{n:g}/{r.removesuffix('min').replace(DEFAULT_RULE, '20')}/{phi:g}" for c, n, r, phi
+                              in zip(table["c_deg"], table["n_cyc"], table["fcr_rule"], table["phi"])])
+    columns, level, diff = t["setting"].unique(), t[t["vs"] == ""], t[t["vs"] != ""]
+    log.info("REPORT battery sensitivities %s, %d common days %s .. %s (every %d), columns = wear EUR/MWh / cycles per "
+             "day / minutes of FCR reserve per side / phi EUR/MWh, the first is the main configuration; robustness only, "
+             "not for choosing", ZONE, len(common), days[0], days[-1], args.every or 1)
+    for title, value in (("EUR/MW/day", "eur_mw_day"), ("% of PF", "pct_of_pf")):
+        log.info("REPORT %s:\n%s", title, level.pivot(index="arm", columns="setting", values=value).loc[
+            level["arm"].unique(), columns].round(1).to_string())
+    main_pairs = {(f"{f}{main_arm}", f"{f}{x}") for f in ("SP-COP-", "PTO-") for x in pairs}
+    asked = [x for x in tests if x in main_pairs | {(f"SP-COP-{x}", f"PTO-{x}") for x in args.sp_cop}]
+    text = [f"{x:.1f}{'*' if lo * hi > 0 else ''}" for x, lo, hi in zip(diff["eur_mw_day"], diff["ci_lo"], diff["ci_hi"])]
+    log.info("REPORT differences arm - vs, EUR/MW/day (* = 95%% CI of the 7-day moving-block bootstrap excludes 0, not "
+             "adjusted for the number of comparisons):\n%s", diff.assign(text=text).pivot(
+                 index=["arm", "vs"], columns="setting", values="text").loc[asked, columns].to_string())
+    changes = order_changes(t)
+    best = level[level["arm"].isin(arms)].pivot(index="arm", columns="setting", values="eur_mw_day").idxmax()
+    cols = ["setting", "arm", "vs", "eur_mw_day", "ci_lo", "ci_hi", "eur_mw_day_main", "ci_lo_main", "ci_hi_main", "clear"]
+    log.info("REPORT does the order of the %d arms that may offer FCR change? Best arm per configuration: %s. Reversed "
+             "pairs: %d over %d configurations of %d pairs each, %d of them clear:\n%s", len(arms),
+             best.value_counts().to_dict(), len(changes), len(columns) - 1, len(tests), changes["clear"].sum(),
+             changes[cols].round(2).to_string(index=False))
 
 
 if __name__ == "__main__":
