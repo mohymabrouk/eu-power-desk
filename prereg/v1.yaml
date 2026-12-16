@@ -16,45 +16,49 @@ splits:
   test: [2026-03-01, 2026-11-30]
   warmup: [2025-06-01, 2025-09-30]  # inside train: rolling out-of-sample forecasts that recalibration and scenarios learn from
 zones: [DE-LU, FR, NL, AT, PL, CZ, HU, SE3, SE4, NO2]
-decision_times_berlin_d_minus_1: {FCR: "USER DECISION 07:30 (as coded) or 07:45", DA: "11:30"}
+decision_times_berlin_d_minus_1: {FCR: "07:30", DA: "11:30"}
 
 metrics:
   primary: CRPS on G21 quantiles, trapezoidal weights, mean over the day's quarter-hours (day-level loss)
   grid_g21: [0.01, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 0.99]
-  secondary: [CRPS on G99, PI80 and PI90 coverage, PIT histograms, energy score of copula paths, GW, MCS 90%]
+  secondary: [PI80 and PI90 coverage, PIT histograms, energy score of copula paths, GW, MCS 90%]
   common_days: every arm is scored on the days where every arm and the actual price are complete
   late_forecast: a live artefact without a verified RFC 3161 token before the decision time counts as a miss
-  price_limits: "USER DECISION clip every arm's quantiles to the SDAC clearing limits of the day? (can only lower the loss; Chronos-2's q01 crossed the floor on 89 validation quarter-hours)"
+  price_limits: every arm's quantiles are cut at the SDAC clearing limits of the delivery day, live and in the backtest (scoring.clip_to_limits)
 
 tests:
-  dm: day-level loss differential; Newey-West variance, bandwidth floor(4 (T/100)^(2/9)); HLN correction; t(T-1); one-sided
-  dm_variance_note: "USER DECISION: NW + HLN over-rejects under positive autocorrelation (about 8% at AR 0.3 in our simulation; loss differences on validation have lag-1 autocorrelation -0.1 to 0.25); keep it, or use fixed-b / EWC"
+  dm: day-level loss differential; equal-weighted cosine (EWC) long-run variance with nu = floor(0.4 T^(2/3)) terms (16 at T = 275), t(nu) critical values; one-sided (Lazarus, Lewis, Stock & Watson 2018)
+  dm_reference: Newey-West, bandwidth floor(4 (T/100)^(2/9)), HLN correction, t(T-1); reported next to it, decides nothing
+  dm_choice: by simulation before the stamp, one-sided 5% at T = 275 - AR(1) 0 / 0.3 / 0.5 rejects 5.1 / 5.1 / 5.3% (Newey-West 5.4 / 6.3 / 7.9%), at the cost of 2-3 points of power
   gw: instruments (1, d_{t-1}), chi2(2), secondary and descriptive (expanding windows)
+  mcs: 90%, T_R statistic, 7-day moving-block bootstrap, 10000 replications, seed 0, per zone and pooled
   coverage_ci: 7-day moving-block bootstrap over days, 10000 replications, seed 0
+  mde: (t(nu) 97.5% + 80% quantiles) * sigma_EWC / sqrt(T)
   alpha: 0.05
   holm_families: [H1, H2, H3]  # each over the 10 zones, FWER 5%
-  bh_fdr: 0.05 across all secondary p-values
+  bh_fdr: 0.05 across all secondary p-values (GW of H1-H3 per zone and pooled; pooled DM of P vs every other arm and of weather vs no weather for A1 and A2; energy score of the DE-LU scenarios; H6)
 
 hypotheses:
-  H1: CRPS(P) < CRPS(A1 LEAR-QRA), per zone; DM; Holm over 10 zones
-  H1_pooled: cross-zone mean daily CRPS(P) < A1; single DM; headline
-  H2: CRPS(P) < CRPS(A4 Chronos-3 zero-shot + covariates), per zone; DM; Holm over 10 zones
+  H1: CRPS(P) < CRPS(A1_WX, the LEAR-QRA with the same weather), per zone; DM; Holm over 10 zones
+  H1_pooled: cross-zone mean daily CRPS(P) < A1_WX; single DM; headline
+  H2: CRPS(P) < CRPS(A4_WX, Chronos-3 small zero-shot with the same zone weather), per zone; DM; Holm over 10 zones
   H3: CRPS(P) < CRPS(P-noNWP), per zone; DM; Holm over 10 zones
   H4: PI80 and PI90 coverage within +-3 pp in at least 8 of 10 zones; block-bootstrap CI; descriptive
-  H5: battery daily P&L of SP-COP-P minus SP-COP-LEAR > 0; moving-block bootstrap 95% CI (block 7, 10000 reps); headline battery result
-  H6: two-stage FCR co-optimisation > DA-only stochastic with a rule-based FCR; same CI; secondary
-  open: "USER DECISION: P, the fine-tuned Chronos-2 of H1-H5, is not built. (a) build it before the stamp, or (b) name the best validated arm as P (A1_WX or A2_WX_CAL) and test H3 as A1_WX vs A1 / A2_WX vs A2. Also: is the reference A1 price-only, or A1_WX with the same weather?"
+  H5: battery daily P&L of SP-COP-P minus SP-COP-A1_WX > 0 (A1 without weather at 07:30, A1_WX at 11:30); moving-block bootstrap 95% CI (block 7, 10000 reps); headline battery result
+  H6: two-stage FCR co-optimisation (SP-COP) > the day-ahead-only stochastic programme with no FCR (DA-COP); same CI; secondary
+  P: the fine-tuned Chronos-2 stays the headline model (decided 2026-12-16); NOT BUILT yet, the stamp waits for it
 
-mde_on_validation:  # 2.80 * sigma_HAC / sqrt(T), T = 151 days, in % of the reference loss; on the 275 test days about x 0.74
-  note: P does not exist yet, so each line is measured on the closest pair of arms that does
-  H1: {pair: A3_NOCOV vs A1, DE-LU: 7.9, FR: 6.1, NL: 7.8, AT: 6.4, PL: 11.4, CZ: 6.2, HU: 6.7, SE3: 7.4, SE4: 5.9, NO2: 8.0}
-  H1_pooled: {pair: A3_NOCOV vs A1, pooled: 3.9}
-  H2: NOT BUILT (A4)
+mde_on_validation:  # formula above, T = 151 days, in % of the reference loss; on the 275 test days about x 0.72
+  note: P does not exist yet, so each line is measured on pairs of arms that do
+  H1:
+    - {pair: A3_NOCOV vs A1_WX, pooled: 6.0, DE-LU: 14.2, FR: 10.9, NL: 13.7, AT: 7.3, PL: 13.3, CZ: 8.2, HU: 7.3, SE3: 11.6, SE4: 13.8, NO2: 19.4}
+    - {pair: A2_WX_CAL vs A1_WX, pooled: 5.0, DE-LU: 11.9, FR: 12.6, NL: 10.3, AT: 5.9, PL: 9.5, CZ: 7.7, HU: 7.6, SE3: 9.1, SE4: 8.2, NO2: 26.7}
+  H2: PENDING  # P stand-in vs A4_WX, from the validation run of A4
   H3:
-    - {pair: A1_WX vs A1, pooled: 3.4, DE-LU: 8.9, FR: 8.1, NL: 8.7, AT: 3.1, PL: 7.1, CZ: 3.3, HU: 2.8, SE3: 9.5, SE4: 8.5, NO2: 13.1}
-    - {pair: A2_WX vs A2, pooled: 5.5, DE-LU: 14.2, FR: 11.2, NL: 12.9, AT: 4.4, PL: 7.8, CZ: 5.6, HU: 6.3, SE3: 10.7, SE4: 10.3, NO2: 22.6}
-  H5: PENDING (SP-COP); deterministic stand-in PTO-A3_NOCOV vs PTO-A1 = 4.2 EUR/MW/day, 2.0% of the P&L
-  H6: PENDING (SP-COP)
+    - {pair: A1_WX vs A1, pooled: 3.9, DE-LU: 10.9, FR: 10.2, NL: 10.2, AT: 4.3, PL: 9.4, CZ: 4.3, HU: 3.8, SE3: 9.3, SE4: 8.8, NO2: 19.0}
+    - {pair: A2_WX vs A2, pooled: 6.9, DE-LU: 16.0, FR: 11.4, NL: 14.3, AT: 4.3, PL: 8.8, CZ: 6.4, HU: 7.4, SE3: 12.1, SE4: 12.2, NO2: 34.8}
+  H5: {pair: SP-COP-A2_WX vs SP-COP-A1, eur_per_mw_day: 5.9, observed: 11.0, ci95: [6.8, 15.3]}  # P does not exist yet; closest pair
+  H6: {pair: SP-COP-A2_WX vs DA-COP-A2_WX, eur_per_mw_day: 24.1, observed: 150.9, ci95: [132.5, 169.0]}
 
 validation_results:  # mean CRPS over the 10 zones, EUR/MWh, 151 days; every choice below was made on these
   A0_EPF: 19.46
@@ -66,28 +70,35 @@ validation_results:  # mean CRPS over the 10 zones, EUR/MWh, 151 days; every cho
   A2_WX_CAL: {crps: 12.19, PI80: 0.79, PI90: 0.90}
 
 arms:
-  A0: {rule: "D-7 same Berlin clock slot + 28-day error quantiles", code: {file: src/eu_power_desk/a0.py, commit: 6fe6826, sha256: 31bd0ff66295f4808e81a245f530458510e9fdf0da7dcc4af753c1ae068407a5}}
+  A0: {rule: "D-7 same Berlin clock slot + 28-day error quantiles", code: {file: src/eu_power_desk/a0.py, commit: 999b19d, sha256: 636ce4d81d1fc5682fd3bec199d0bfbaec228e01d956a68dcfbfc93c624914ef}}
   A0_EPF: {rule: "D-7 Mon/Sat/Sun, D-1 Tue-Fri + 28-day error quantiles", code: same file as A0}
   A1:
     name: LEAR-QRA, prices only
     config: LEAR on 182 and 364 days, asinh, weekly refit; quantile regression averaging on 182 days, pooled by hour
     seeds: none (deterministic)
-    code: {file: src/eu_power_desk/a1.py, commit: 9abd202, sha256: 275544d097031912643eac8013a274d663c44c49d9613dee1ba3e6eadc5a7c0f}
+    code: {file: src/eu_power_desk/a1.py, commit: 999b19d, sha256: 67260c4dffe30474ad19f02831d477cf12ae13409d2e1571494e9870e19a1f48}
   A1_WX: {name: A1 + zone weather of the 00z D-1 run (zone means only), code: same file as A1}
   A2:
     name: LightGBM quantile regression, prices only
     config: {n_estimators: 400, learning_rate: 0.05, num_leaves: 31, min_child_samples: 100, subsample: 0.8, subsample_freq: 1, colsample_bytree: 0.9, refit: monthly, tuned: false}
     seeds: [0]
-    code: {file: src/eu_power_desk/a2.py, commit: 9abd202, sha256: e60a0ad14e6d6d447eeaf78bab7c5d769f137d6b6efe0b75fa1466eddd83e7f6}
+    code: {file: src/eu_power_desk/a2.py, commit: 999b19d, sha256: 036947a2ef89648dd194136365e8facea9e90731a5f9b038eb8a1bc6c3a9a365}
   A2_WX: {name: A2 + zone weather of the 00z D-1 run (means and PCA scores), code: same file as A2}
   A3:
     name: Chronos-2 zero-shot, context 8192 quarter-hours
-    variant: "USER DECISION: with calendar covariates (spec) or price only (A3_NOCOV, better on validation in 9 of 10 zones)"
+    variant: PENDING  # price only (A3_NOCOV) beats calendar covariates in 9 of 10 zones; the weather variants are being validated
     model: amazon/chronos-2
     revision: 29ec3766d36d6f73f0696f85560a422f50e8498c
     weights_sha256: ddcda3c7508bf2528087723e98a20707cc04b7f370ae275a9fd88078ddba4f42
-    code: {file: src/eu_power_desk/a3.py, commit: 9abd202, sha256: bf3db611310c3d80eb6904b8961c0abf325b03305064a5d59af90ac73c4f3116}
-  A4: {name: Chronos-3 zero-shot, weights_sha256: NOT BUILT}
+    code: {file: src/eu_power_desk/a3.py, commit: 5352d53, sha256: d888f343f5f987fac121ce39a3658ac45395a66609b192481f224f4019c17d69}
+  A4:
+    name: Chronos-3 small zero-shot on exactly A3's inputs (context 8192 quarter-hours), + zone weather (A4_WX)
+    options: {cross_learning: false, clip_nonnegative: false, snap_integers: false}  # the first would share later days across a batch
+    model: amazon/chronos-3-small
+    revision: 807c03969daac1d7048aa2af2b7dadcee11d4747
+    weights_sha256: db823149c223b1c164acac77a93ad1878589a5ba95d89d74ca56c6f2e97dd6d4
+    training_cutoff: 2025-01-15  # model card
+    code: {file: src/eu_power_desk/a4.py, commit: 5352d53, sha256: 11de93abeb5206024ab3431e56476a5dbb952c323ead839835923bd9cb717745}
   P: {name: Chronos-2 fine-tuned, method: NOT BUILT, seeds: NOT BUILT, weights_sha256: NOT BUILT}
   P_noNWP: {name: Chronos-2 fine-tuned without NWP, seeds: NOT BUILT, weights_sha256: NOT BUILT}
 
@@ -95,30 +106,41 @@ recalibration:  # applied to an arm only if its raw pooled PI80 or PI90 is off b
   rule: each quantile level is shifted by the same-level quantile of its own errors over the last 91 available days
   chosen_from: 3 methods x 3 windows on A2_WX, lowest pooled CRPS among the settings within 3 pp of nominal
   applies_to: [A2, A2_WX]
-  code: {file: src/eu_power_desk/recal.py, commit: 2a8e3a2, sha256: 61563df178c8f874e69a1409784a0a16ee73e82b2b5190f70b09d7c307711188}
+  code: {file: src/eu_power_desk/recal.py, commit: 27d0e54, sha256: 3f54bbb337ac46213f05f4ee39c84e2c80bee931caee097573a1d951751df5f7}
 
 battery:
   asset: 10 MW / 20 MWh, 0.95 each way, start and end at 50%
   fcr_rule: 20 min of full power per side, kappa 1.25, whole MW, 6 blocks
-  degradation_eur_per_mwh: "USER DECISION: 10 (as coded; grid 0, 10, 20, 30)"
-  max_cycles_per_day: "USER DECISION: 1.5 (as coded; grid 1, 1.5, 2)"
+  degradation_eur_per_mwh: 10  # sensitivity grid 0, 10, 20, 30
+  max_cycles_per_day: 1.5  # sensitivity grid 1, 1.5, 2
   assumptions: every bid is awarded, FCR activation and state-of-charge management cost nothing
-  deterministic_arms: {file: src/eu_power_desk/battery.py, commit: fb11954, sha256: 4c6c505a707557c2b1739c26ec22d2e096c672e59c63f29289d44d623e2b42cc}
-  settlement: {file: src/eu_power_desk/settle.py, commit: fb11954, sha256: 00588d7a120edec01593f757a51f52ed52f881467eaaf14bcf2a8f3e4d099eb6}
-  SP_COP: PENDING (two-stage stochastic programme with copula scenarios)
+  deterministic_arms: {file: src/eu_power_desk/battery.py, commit: fb875a8, sha256: d9a3101e00baf5100567b8b040af300d392dbe07c51eaa8183bcb58e879c8ef3}
+  settlement: {file: src/eu_power_desk/settle.py, commit: 43d5550, sha256: ca10dcccaa7727c4b775d6c99656f4128f8cbe29cf82235dd40035efc9bc779b}
+  SP_COP:
+    what: two-stage stochastic programme; Gaussian-copula scenarios from the model's own past errors (200 paths cut to 50), 8 price levels per quarter-hour
+    stages: FCR offer at 07:30 from the forecast of that time, day-ahead curves at 11:30 from the later forecast with the FCR offer fixed
+    scenarios: 50  # smallest count within 0.5% of 200 on validation
+    fallback: deterministic schedule on the median if there is no solution in 120 s or the gap is above 1%
+    code: {file: src/eu_power_desk/stochastic.py, commit: fb875a8, sha256: 03fc388295eff188cce32aace0af8e419812ea9233607fc2a0c13a1481379a88}
+    validation_eur_per_mw_day: {PF: 240.3, SP-COP-A2_WX: 224.4, PTO-A2_WX: 223.7, PTO-A3_NOCOV: 216.2, SP-COP-A3_NOCOV: 215.3, PTO-A1: 214.7, SP-COP-A1: 213.4, FCR-MAX: 192.5, DA-COP-A2_WX: 73.6, SP-IND-A2_WX: 14.9}
+    note: SP-COP ties with the deterministic schedule (A2_WX +0.7, CI -0.2 to 1.4), since 0 to 2% of its volume carries a price limit; H5 therefore compares forecasters, not optimisers
 
-scoring_code: {file: src/eu_power_desk/scoring.py, commit: 9abd202, sha256: 91cf1e783c89ad5d6d5bee840c397dc1345f903d4e263289cf99c4d661f15fc3}
-weather_code: {file: src/eu_power_desk/weather.py, commit: eee3b70, sha256: 0bd98534478e4ac2eba77393ffdb93d035528282fdfc9d0b29e782d83d709b1e}
+final_test_code: {file: src/eu_power_desk/final_test.py, commit: cc1a722, sha256: 901c68cc24d006284ced1662dc51abda6380baf5e30931dad00554dcab2eb7cc}
+scoring_code: {file: src/eu_power_desk/scoring.py, commit: cc1a722, sha256: 44b92fe3b075dba967ba75d20b493924588e4971d8904dbe7c654ee99a41bb49}
+price_limits_code: {file: src/eu_power_desk/entsoe.py, commit: 09aedb8, sha256: d523dc0e6d094273fa98974feac2e3e86f62bdcfb9c74b72e43bc8915ea7abac}
+calendar_code: {file: src/eu_power_desk/calendars.py, commit: a8ec313, sha256: 3bddbd3c2e06173a1735336fbff260a20f97c076c6a2d4b026e483309b5c8744}
+shared_code: {file: src/eu_power_desk/common.py, commit: eee3b70, sha256: da668a275c17b02906a89f7337dbd520dd5402016fefd168eea79f3cb00617c6}
+weather_code: {file: src/eu_power_desk/weather.py, commit: 27d0e54, sha256: eca3dd856b859075d284b2576dfa7fe937b93dccad696a0f4aa883531debb54b}
 feature_code: {file: src/eu_power_desk/features.py, commit: eee3b70, sha256: 0954f47b17ad07b39259c05cf3e250840a0dc3b0cb239c5308f52c88acbc31dd}
 
 data_manifests_sha256:  # train and validation inputs as used; the test inputs are hashed when the test runs
   prices: 487edf33a00ef32d21be2aa70bbd355bf873e123fee244280bb967e4848e9073
   load_forecasts: 2182941413ea16af6dc362204d6e59375f32cdfbb1208168b23efaec34fc93d6  # in the panel, not used by any arm
   feature_panel: d92bd0156df6a306531c540d898723ab949b526c33630eb93027a59cf8307520
-  weather_zone_features: 3ed987d4f2f18a1b9b9a01b16ce6272409a17f88ee72824a6066807d41b518f0
+  weather_zone_features: ee23a727b917597260217e23ae54d01debacca36108b55c8f1ac312079a11450
   weather_pca: 263c8ffe39df615dbef254c485addff26a1701fc7fd2bc1e70843a7f4da6c7e7  # fitted on train only, pca_id f119e8b8c555
-  feature_panel_weather: b7fe6a77655b23e061b242d48e1ef679e347a04c04086ae12cbee1397e8bf028
-  note: the weather tables grow when the backfill reaches 2026-12; the PCA and all train and validation rows must stay identical
+  feature_panel_weather: ffde9fe1f6cc89c48da64180e81da2e16ba196ce68f5075190ba9c0d3be4f486
+  note: weather tables as of the end of the backfill (2026-12-16); rebuilt that day with the PCA and all train and validation rows identical
 
 kill_criteria:
   K1: if P does not beat A3 by at least 2% pooled CRPS on validation, drop fine-tuning (study becomes zero-shot vs LEAR-QRA)
@@ -131,7 +153,7 @@ kill_criteria:
     K1: open (P is NOT BUILT)
     K2: passed (weather cuts CRPS in DE-LU by 18% for A1 and 33% for A2)
     K3: triggered for A2_WX (PI90 off by 13 pp); recalibration above
-    K4: deterministic arms passed (0 dominance or feasibility violations, 0 curtailed days); SP_COP PENDING
+    K4: passed (deterministic and SP-COP arms, 0 dominance or feasibility violations, 0 curtailed days; only the weak baseline SP-IND is curtailed, on 92% of days)
     K5: open (first live delivery day 2026-12-16)
 
-test_command: NOT BUILT  # the single command that scores the test window and writes results/test_v1.parquet (stamped the same way)
+test_command: uv run python -m eu_power_desk.final_test  # forecasts and scores the test window once, writes results/test_v1.parquet and .log (stamped the same way)
