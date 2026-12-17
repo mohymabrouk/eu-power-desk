@@ -46,14 +46,14 @@ hypotheses:
   H4: PI80 and PI90 coverage within +-3 pp in at least 8 of 10 zones; block-bootstrap CI; descriptive
   H5: battery daily P&L of SP-COP-P minus SP-COP-A1_WX > 0 (A1 without weather at 07:30, A1_WX at 11:30); moving-block bootstrap 95% CI (block 7, 10000 reps); headline battery result
   H6: two-stage FCR co-optimisation (SP-COP) > the day-ahead-only stochastic programme with no FCR (DA-COP); same CI; secondary
-  P: the fine-tuned Chronos-2 stays the headline model (decided 2026-12-16); NOT BUILT yet, the stamp waits for it
+  P: USER DECISION  # decided 2026-12-16 as the fine-tuned Chronos-2 (NOT BUILT); asked again 2026-12-17, as zero-shot A4_WX beats A1_WX by 18% on validation
 
 mde_on_validation:  # formula above, T = 151 days, in % of the reference loss; on the 275 test days about x 0.72
   note: P does not exist yet, so each line is measured on pairs of arms that do
   H1:
     - {pair: A3_NOCOV vs A1_WX, pooled: 6.0, DE-LU: 14.2, FR: 10.9, NL: 13.7, AT: 7.3, PL: 13.3, CZ: 8.2, HU: 7.3, SE3: 11.6, SE4: 13.8, NO2: 19.4}
     - {pair: A2_WX_CAL vs A1_WX, pooled: 5.0, DE-LU: 11.9, FR: 12.6, NL: 10.3, AT: 5.9, PL: 9.5, CZ: 7.7, HU: 7.6, SE3: 9.1, SE4: 8.2, NO2: 26.7}
-  H2: PENDING  # P stand-in vs A4_WX, from the validation run of A4
+  H2: {pair: A2_WX_CAL vs A4_WX, pooled: 6.2, DE-LU: 10.5, FR: 13.9, NL: 13.7, AT: 6.6, PL: 13.6, CZ: 9.0, HU: 8.3, SE3: 11.2, SE4: 8.6, NO2: 36.5}
   H3:
     - {pair: A1_WX vs A1, pooled: 3.9, DE-LU: 10.9, FR: 10.2, NL: 10.2, AT: 4.3, PL: 9.4, CZ: 4.3, HU: 3.8, SE3: 9.3, SE4: 8.8, NO2: 19.0}
     - {pair: A2_WX vs A2, pooled: 6.9, DE-LU: 16.0, FR: 11.4, NL: 14.3, AT: 4.3, PL: 8.8, CZ: 6.4, HU: 7.4, SE3: 12.1, SE4: 12.2, NO2: 34.8}
@@ -68,6 +68,10 @@ validation_results:  # mean CRPS over the 10 zones, EUR/MWh, 151 days; every cho
   A1_WX: {crps: 12.41, PI80: 0.78, PI90: 0.88}
   A2_WX: {crps: 12.40, PI80: 0.64, PI90: 0.77}
   A2_WX_CAL: {crps: 12.19, PI80: 0.79, PI90: 0.90}
+  A4_NOCOV: 11.93
+  A3_WX: {crps: 11.90, PI80: 0.82, PI90: 0.91}
+  A3_WXT: {crps: 11.67, PI80: 0.82, PI90: 0.92}
+  A4_WX: {crps: 10.16, PI80: 0.79, PI90: 0.89}  # best in all 10 zones, alone in the 90% model confidence set
 
 arms:
   A0: {rule: "D-7 same Berlin clock slot + 28-day error quantiles", code: {file: src/eu_power_desk/a0.py, commit: 999b19d, sha256: 636ce4d81d1fc5682fd3bec199d0bfbaec228e01d956a68dcfbfc93c624914ef}}
@@ -86,7 +90,7 @@ arms:
   A2_WX: {name: A2 + zone weather of the 00z D-1 run (means and PCA scores), code: same file as A2}
   A3:
     name: Chronos-2 zero-shot, context 8192 quarter-hours
-    variant: PENDING  # price only (A3_NOCOV) beats calendar covariates in 9 of 10 zones; the weather variants are being validated
+    variant: A3_NOCOV (price only) is scored; on validation A3_WX and A3_WXT (with weather) were better, and both are far behind A4_WX
     model: amazon/chronos-2
     revision: 29ec3766d36d6f73f0696f85560a422f50e8498c
     weights_sha256: ddcda3c7508bf2528087723e98a20707cc04b7f370ae275a9fd88078ddba4f42
@@ -150,7 +154,7 @@ kill_criteria:
   K5: if more than 3 of the first 14 live days are missed, cut the live P arm and keep only the cheap baselines live
   nulls: published as nulls, with the MDE
   outcome_on_validation:
-    K1: open (P is NOT BUILT)
+    K1: open (P is NOT BUILT; it would have to beat A3_WX, 11.90, by 2%)
     K2: passed (weather cuts CRPS in DE-LU by 18% for A1 and 33% for A2)
     K3: triggered for A2_WX (PI90 off by 13 pp); recalibration above
     K4: passed (deterministic and SP-COP arms, 0 dominance or feasibility violations, 0 curtailed days; only the weak baseline SP-IND is curtailed, on 92% of days)
