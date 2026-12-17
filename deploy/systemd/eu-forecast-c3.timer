@@ -1,0 +1,14 @@
+# 3 min after each try of eu-forecast-wx.timer, which uses the same 00z run and lock. The job does nothing once tomorrow's
+# Chronos-3 forecast is issued.
+[Unit]
+Description=eu_power_desk Chronos-3 weather forecast: every 10 min 08:43-11:23 Berlin until tomorrow's is issued
+
+[Timer]
+OnCalendar=*-*-* 08:43,53:00 Europe/Berlin
+OnCalendar=*-*-* 09,10:03,13,23,33,43,53:00 Europe/Berlin
+OnCalendar=*-*-* 11:03,13,23:00 Europe/Berlin
+AccuracySec=1s
+Unit=eu-wx@forecast-c3.service
+
+[Install]
+WantedBy=timers.target

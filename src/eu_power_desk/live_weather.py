@@ -1,4 +1,4 @@
-"""A2_WX live: the parts of the morning weather forecast (jobs fit-wx, forecast-wx and seed-wx of daily.py).
+"""The morning weather forecasts: A2_WX (jobs fit-wx, forecast-wx and seed-wx of daily.py) and A4_WX (job forecast-c3).
 
 The model of `a2.py --weather` (LightGBM quantiles on lagged prices, calendar and the zone weather of the 00z D-1 ECMWF
 run), trained and applied outside the backtest. It is issued between the arrival of that run and 11:30 on D-1, next to
@@ -17,6 +17,11 @@ Point in time
 Models: one refit for the first live day and one for every first of a month (a2's rule), in
 data/models/a2_wx/<refit day>/: one gzipped JSON list of 21 LightGBM text models per zone, and meta.json (training days,
 rows, label availability, PCA, parameters, hashes), written last: a folder without it is not a model.
+
+A4_WX (Chronos-3 small with the zone weather, the headline model of the pre-registration) needs no fit, PCA model or
+calibration: forecast_chronos gives it the inputs of its backtest, the last 85 days of prices and, for each of them, the
+weather of the run that day's own decision had. This context may lie in the test window, as the prices A3_NOCOV reads
+every day do: nothing is trained on it or chosen with it.
 """
 
 from __future__ import annotations
@@ -33,12 +38,12 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from . import a2, features, scoring, weather
+from . import a2, a3, features, scoring, weather
 from .common import DATA, DECISIONS, Fetcher, now_utc, redact, stage_runs, write_bytes_atomic
 from .features import decision_ts
 from .scoring import QCOLS
 
-MODEL = "A2_WX"
+MODEL, CHRONOS = "A2_WX", "A4_WX"
 LIVE_FROM = scoring.TEST[1] + timedelta(days=1)  # first delivery day after the locked test window
 MODELS = DATA / "models" / "a2_wx"
 VALIDATION_FC = DATA / "forecasts" / "a2_weather_validation.parquet"
@@ -203,19 +208,44 @@ def month_model(d: date, prices: pd.DataFrame, log, time_left: pd.Timedelta | No
 
 # ---------------------------------------------------------------- forecasts
 
-def forecast(d: date, run: dict, meta: dict, prices: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
-    """(raw A2_WX rows for delivery day d in a2's layout, zones without D-1 prices) from a complete 00z run."""
+def fresh_slots(run: dict) -> tuple[pd.DataFrame, str]:
+    """(weather rows of D's own run, pca_id): plausible values only, and available once this machine had fetched them."""
     table, pca_id = weather.stored_slots(DATA, [run])
-    if pca_id != meta["pca_id"]:
-        raise RuntimeError(f"model of {meta['refit_day']} was trained on PCA {meta['pca_id']}, stored is {pca_id}")
     bad = [v for v, (lo, hi) in weather.RANGES.items() if not table[v].between(lo, hi).all()]
     if bad or table.empty:
         raise RuntimeError(f"weather of the {run['run_date']} run is missing or implausible: {bad or 'no rows'}")
     table["available_ts"] = table[["available_ts", "ingested_ts"]].max(axis=1)  # ours only once it was fetched
-    panel = live_panel(prices, [d], table)
-    if panel["nwp_missing"].any():
+    return table, pca_id
+
+
+def need_weather(rows: pd.DataFrame, run: dict) -> None:
+    if rows["nwp_missing"].any():
         raise RuntimeError(f"the {run['run_date']} run was not here before the decision "
                            f"(published {run['available_ts']}, fetched {run['ingested_ts']})")
+
+
+def forecast_chronos(d: date, run: dict, prices: pd.DataFrame, pipeline) -> tuple[pd.DataFrame, list]:
+    """(A4_WX rows for delivery day d, zones skipped for want of D-1 prices) from a complete 00z run."""
+    days = scoring.days_between(d - timedelta(days=a3.CONTEXT // 96 + 1), d)
+    past = [weather.run_info(DATA, x, stage) for x in days[:-1] for stage in DECISIONS]
+    past = [r for r in past if r["complete"]]
+    tables = [fresh_slots(run)[0], *([weather.stored_slots(DATA, past)[0]] if past else [])]
+    panel = live_panel(prices, days, pd.concat(tables, ignore_index=True))
+    need_weather(panel[panel["delivery_date"] == d], run)
+    fc, skipped = a3.run(prices[prices["delivery_date"] >= days[0]], [d], pipeline, CHRONOS, with_covariates=False,
+                         weather=panel)
+    if fc.empty:
+        raise RuntimeError(f"no zone has the prices of {d - timedelta(days=1)}")
+    return fc, skipped
+
+
+def forecast(d: date, run: dict, meta: dict, prices: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    """(raw A2_WX rows for delivery day d in a2's layout, zones without D-1 prices) from a complete 00z run."""
+    table, pca_id = fresh_slots(run)
+    if pca_id != meta["pca_id"]:
+        raise RuntimeError(f"model of {meta['refit_day']} was trained on PCA {meta['pca_id']}, stored is {pca_id}")
+    panel = live_panel(prices, [d], table)
+    need_weather(panel, run)
     rows = []
     for z, r in panel.groupby("zone"):
         if z not in meta["zones"] or r[a2.PRICE_INPUTS].isna().all().all():

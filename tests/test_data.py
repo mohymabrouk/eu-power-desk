@@ -171,6 +171,7 @@ def test_a0_reported_crps_recomputed_by_hand():
 # calendar covariates, a3_weather with the zone weather (WXT: and the calendar), a4 Chronos-3 small on A3's inputs.
 # A model name lives in one validation table only (the arms concatenate the tables for scoring).
 # *_warmup: the same models on scoring.WARMUP. Models *_FCR are issued at the FCR decision, all others at the DA one.
+# a4_fcr_*: the battery's zone only (DE-LU), all others every zone.
 FORECASTS = {
     "a0_validation": {"A0", "A0_EPF", "NAIVE_D1"},
     "a1_validation": {"A1"},
@@ -178,6 +179,7 @@ FORECASTS = {
     "a3_validation": {"A3", "A3_NOCOV"},
     "a3_weather_validation": {"A3_WX", "A3_WXT"},
     "a4_validation": {"A4_NOCOV", "A4_WX"},
+    "a4_fcr_validation": {"A4_WX_FCR"},
     "a1_weather_validation": {"A1_WX"},
     "a2_weather_validation": {"A2_WX"},
     "a2_weather_fcr_validation": {"A2_WX_FCR"},
@@ -190,6 +192,7 @@ FORECASTS = {
     "a3_warmup": {"A3_NOCOV"},
     "a3_weather_warmup": {"A3_WX"},
     "a4_warmup": {"A4_WX"},
+    "a4_fcr_warmup": {"A4_WX_FCR"},
     "recal_warmup": {f"{m}_CAL" for m in recal.SOURCES},
 }
 QUANTILES = ["q01", *(f"q{k:02d}" for k in range(5, 100, 5)), "q99"]  # G21 written out again, not read from scoring
@@ -235,9 +238,10 @@ def test_forecast_covers_every_zone_day(name):
     days = forecast_days(name)
     assert set(fc["delivery_date"]) == set(days)
     assert not fc["delivery_date"].between(*scoring.TEST).any()
-    assert set(fc["zone"]) == set(entsoe.ZONES)
+    zones = {"DE-LU"} if name.startswith("a4_fcr") else set(entsoe.ZONES)
+    assert set(fc["zone"]) == zones
     n = fc.groupby(["model", "zone", "delivery_date"]).size()
-    assert len(n) == len(FORECASTS[name]) * len(entsoe.ZONES) * len(days)  # no model-zone-day skipped
+    assert len(n) == len(FORECASTS[name]) * len(zones) * len(days)  # no model-zone-day skipped
     assert (n.to_numpy() == n.index.get_level_values("delivery_date").map(lambda d: day_hours(d) * 4)).all()
 
 

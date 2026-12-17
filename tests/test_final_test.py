@@ -26,9 +26,9 @@ VALIDATION, TEST = (date(2025, 12, 1), date(2026, 3, 15)), (date(2026, 3, 16), d
 TEST_DAYS = scoring.days_between(*TEST)
 GAP = date(2026, 3, 20)  # no DE-LU price; arms that need D-1, D-2, D-3 and D-7 miss four more days
 LOST = [GAP + timedelta(days=k) for k in (0, 1, 2, 3, 7)]
-ERROR = {"P": 3, "P_FCR": 4, "A4_WX": 6, "P_noNWP": 7, "A1_WX": 6, "A1": 9, "A2": 10, "A2_WX": 8, "A2_WX_FCR": 8,
+P = "A4_WX"  # the headline model
+ERROR = {P: 3, "A4_WX_FCR": 4, "A3_WX": 6, "A4_NOCOV": 7, "A1_WX": 6, "A1": 9, "A2": 10, "A2_WX": 8, "A2_WX_FCR": 8,
          "A3_NOCOV": 8, "A0_EPF": 12, "A0": 16}  # EUR/MWh: standard deviation of each fake arm's error
-STEMS = {"P": "p", "P_FCR": "p_fcr", "P_noNWP": "p_nonwp", "A4_WX": "a4"}
 
 
 @cache
@@ -111,11 +111,14 @@ def store(tmp_path, monkeypatch):
         def run_arm(x: Run):
             made.append(name)
             assert x.prices["delivery_date"].max() == x.days[-1]
-            return fake_forecast(name, x.days)
+            assert x.zones == (["DE-LU"] if "_FCR" in name else ZONES)  # 07:30 forecasts: for the battery alone
+            fc = fake_forecast(name, x.days)
+            return fc[fc["zone"].isin(x.zones)].reset_index(drop=True)
         return run_arm
 
     old = final_test.ARMS
-    arms = {m: Arm(STEMS.get(m) or old[m].stem, make(m)) for m in ERROR}
+    assert set(old) == set(ERROR)
+    arms = {m: Arm(old[m].stem, make(m)) for m in ERROR}
     monkeypatch.setattr(final_test, "ARMS", arms)
     (data / "forecasts").mkdir()
     for stem in {a.stem for a in arms.values()}:
@@ -131,10 +134,6 @@ def freeze(tmp_path, text: str | None = None) -> None:
     text = text or f"status: FROZEN\ncode: {{file: src/eu_power_desk/scoring.py, commit: 0000000, sha256: {sha}}}\n"
     scoring.PREREG.write_text(text, encoding="utf-8")
     write_ots(scoring.PREREG)
-
-
-def without(arms: dict, *names: str) -> dict:
-    return {k: v for k, v in arms.items() if k not in names}
 
 
 # ---------------------------------------------------------------- what refuses the test
@@ -156,10 +155,6 @@ def test_the_test_is_refused_until_every_condition_holds(store, monkeypatch):
     with pytest.raises(RuntimeError, match=r"differs from the pre-registration: \['src/eu_power_desk/a1.py'\]"):
         final_test.main([])
     freeze(store["tmp"])
-    monkeypatch.setattr(final_test, "ARMS", without(store["arms"], "P", "P_FCR"))
-    with pytest.raises(RuntimeError, match=r"not built: \['P', 'P_FCR'\]"):
-        final_test.main([])
-    monkeypatch.setattr(final_test, "ARMS", store["arms"])
     final_test.open_the_test()  # everything holds
     (store["tmp"] / "results").mkdir()
     (store["tmp"] / "results" / "test_v1.parquet").write_bytes(b"")
@@ -167,18 +162,32 @@ def test_the_test_is_refused_until_every_condition_holds(store, monkeypatch):
         final_test.main([])
 
 
-def test_today_the_real_command_needs_arms_that_do_not_exist():
-    assert not final_test.built("P")  # remove when the fine-tuned model is in ARMS
-    with pytest.raises(RuntimeError, match="arm P_noNWP is not built"):
-        final_test.needed(rehearsal=False)
-    scored, extra = final_test.needed(rehearsal=True)
-    assert {"A1_WX", "A4_WX"} < set(scored) and "A2_WX_FCR_CAL" in extra
-    assert all(map(final_test.built, scored + extra))
+def test_every_arm_the_test_uses_exists_and_every_arm_is_used():
+    used = {*final_test.SCORED, *(m for pair in final_test.PAIRS.values() for m in pair)}
+    assert {m.removesuffix("_CAL") for m in used} == set(final_test.ARMS)
+    assert {m for pair in final_test.HYPOTHESES.values() for m in pair} <= set(final_test.SCORED)
+
+
+def test_the_chronos_arms_get_their_own_weights_inputs_and_stage(monkeypatch):
+    """The real arms: which weights, covariates and panel stage reach a3.run."""
+    got = {}
+    monkeypatch.setattr(final_test.a4, "load_pipeline", lambda: "Chronos-3")
+    monkeypatch.setattr(final_test.a3, "run", lambda prices, days, pipe, model, with_covariates, weather, stage: (
+        got.update({model: (pipe, with_covariates, weather, stage)}), None))
+    run = type("Run", (), {"prices": None, "days": [], "panel": lambda self, stage="DA", weather=False: (stage, weather)})()
+    for name in ("A3_NOCOV", "A3_WX", "A4_NOCOV", "A4_WX", "A4_WX_FCR"):
+        final_test.ARMS[name].make(run)
+    assert got == {"A3_NOCOV": (None, False, None, "DA"), "A3_WX": (None, False, ("DA", True), "DA"),
+                   "A4_NOCOV": ("Chronos-3", False, None, "DA"), "A4_WX": ("Chronos-3", False, ("DA", True), "DA"),
+                   "A4_WX_FCR": ("Chronos-3", False, ("FCR", True), "FCR")}
 
 
 def test_settings_are_the_decided_ones():
-    assert final_test.HYPOTHESES["H1"] == ("P", "A1_WX")  # the regression gets the same weather
-    assert final_test.H6 == ("SP-COP-P", "DA-COP-P") and not stochastic.FAMILIES["DA-COP-"][1]  # against FCR = 0
+    assert final_test.HYPOTHESES == {"H1": ("A4_WX", "A1_WX"),  # the regression gets the same weather
+                                     "H2": ("A4_WX", "A3_WX"), "H3": ("A4_WX", "A4_NOCOV")}
+    assert final_test.PAIRS["A4_WX"] == ("A4_WX_FCR", "A4_WX")
+    assert final_test.H5 == ("SP-COP-A4_WX", "SP-COP-A1_WX")
+    assert final_test.H6 == ("SP-COP-A4_WX", "DA-COP-A4_WX") and not stochastic.FAMILIES["DA-COP-"][1]  # against FCR = 0
     cfg = stochastic.Config()
     assert (cfg.asset.c_deg, cfg.asset.n_cyc, cfg.n_scen) == (10, 1.5, 50)
     assert decision_ts(date(2026, 3, 2), "FCR") == pd.Timestamp("2026-03-01 07:30", tz="Europe/Berlin")
@@ -218,7 +227,6 @@ def test_rehearsal_runs_the_whole_command_and_ignores_later_prices(store, monkey
     px, (first, last) = store["prices"], (date(2026, 3, 2), date(2026, 3, 15))
     px.assign(price_eur_mwh=px["price_eur_mwh"].where(px["delivery_date"] <= last, 3999.0)).to_parquet(
         store["data"] / "entsoe" / "da_price.parquet")
-    monkeypatch.setattr(final_test, "ARMS", without(store["arms"], "P", "P_FCR", "P_noNWP"))
     cal = [fake_forecast(m, scoring.days_between(*VALIDATION)).assign(model=f"{m}_CAL")
            for m in ("A2", "A2_WX", "A2_WX_FCR")]
     pd.concat(cal).to_parquet(store["data"] / "forecasts" / "recal_validation.parquet")
@@ -228,11 +236,10 @@ def test_rehearsal_runs_the_whole_command_and_ignores_later_prices(store, monkey
     out = pd.read_parquet(folder / "results" / "test_v1.parquet").set_index(
         ["table", "zone", "model", "vs", "item", "metric"])["value"]
     assert not (store["tmp"] / "results").exists()
-    assert set(out["H1"].index.get_level_values("model")) == {"A2_WX_CAL"}  # the stand-in is named, not hidden
     text = (folder / "results" / "test_v1.log").read_text()
-    assert "REHEARSAL" in text and "'P': 'A2_WX_CAL'" in text
+    assert "REHEARSAL" in text
     distance = json.loads(text.split("stored validation forecasts, EUR/MWh: ")[1].split("\n")[0])
-    assert distance["A1"] == distance["A0"] == 0 and distance["A2_WX_CAL"] > 0  # stored: raw
+    assert distance["A1"] == distance["A0"] == distance["A4_WX_FCR"] == 0 and distance["A2_WX_CAL"] > 0  # stored: raw
     days = scoring.days_between(first, last)
     for zone in ZONES:
         loss = scoring.daily_losses(scoring.score(fake_forecast("A1_WX", days), px))
@@ -276,49 +283,49 @@ def test_whole_test_run(opened, monkeypatch, caplog):
 
     # H1 again from the forecasts themselves, with the days the gap costs
     px, z = opened["prices"], {}
-    for name in ("P", "A1_WX"):
+    for name in (P, "A1_WX"):
         fc = fake_forecast(name, TEST_DAYS)
         day = scoring.daily_losses(scoring.score(fc, px))
         z[name] = day.pivot(index="delivery_date", columns="zone", values="loss")
         assert sorted(set(TEST_DAYS) - set(z[name]["DE-LU"].dropna().index)) == LOST
-    p = {zone: scoring.ewc_test(*(z[m][zone].dropna() for m in ("A1_WX", "P"))) for zone in ZONES}
-    pooled = scoring.ewc_test(*(z[m].dropna().mean(axis=1) for m in ("A1_WX", "P")))
+    p = {zone: scoring.ewc_test(*(z[m][zone].dropna() for m in ("A1_WX", P))) for zone in ZONES}
+    pooled = scoring.ewc_test(*(z[m].dropna().mean(axis=1) for m in ("A1_WX", P)))
     assert [p["DE-LU"]["T"], p["NL"]["T"], pooled["T"]] == [15, 20, 15]
     for zone, test in {**p, "POOLED": pooled}.items():
-        assert value["H1", zone, "P", "A1_WX", "", "p_better"] == pytest.approx(test["p_b_better"])
-        assert value["H1", zone, "P", "A1_WX", "", "T"] == test["T"]
-        assert value["H1", zone, "P", "A1_WX", "", "reject"] == 1  # half the error: found even on 15 days
+        assert value["H1", zone, P, "A1_WX", "", "p_better"] == pytest.approx(test["p_b_better"])
+        assert value["H1", zone, P, "A1_WX", "", "T"] == test["T"]
+        assert value["H1", zone, P, "A1_WX", "", "reject"] == 1  # half the error: found even on 15 days
     holm = scoring.holm([p[zone]["p_b_better"] for zone in ZONES])
-    np.testing.assert_allclose([value["H1", zone, "P", "A1_WX", "", "p_holm"] for zone in ZONES], holm)
+    np.testing.assert_allclose([value["H1", zone, P, "A1_WX", "", "p_holm"] for zone in ZONES], holm)
     assert [value["scores", z, "A0", "", "", "days"] for z in ("DE-LU", "NL", "POOLED")] == [15, 20, 15]
-    assert value["crps_by_period", "NL", "P", "", "clock-change days", "days"] == 1  # 2026-03-29, 92 quarter-hours
-    both = fake_forecast("P", TEST_DAYS).merge(px, on=["zone", "delivery_date", "event_ts"])
-    both = both[both["delivery_date"].isin(z["P"]["DE-LU"].dropna().index) | (both["zone"] == "NL")]
+    assert value["crps_by_period", "NL", P, "", "clock-change days", "days"] == 1  # 2026-03-29, 92 quarter-hours
+    both = fake_forecast(P, TEST_DAYS).merge(px, on=["zone", "delivery_date", "event_ts"])
+    both = both[both["delivery_date"].isin(z[P]["DE-LU"].dropna().index) | (both["zone"] == "NL")]
     off = pd.DataFrame({k: both["price_eur_mwh"].between(both[lo], both[hi]) - nominal
                         for k, lo, hi, nominal in (("PI80", "q10", "q90", 0.8), ("PI90", "q05", "q95", 0.9))})
     off = off.groupby(both["zone"]).mean()
     for zone, k in itertools.product(ZONES, off):
-        assert value["H4", zone, "P", "", "", f"off_{k}"] == pytest.approx(off.loc[zone, k])
+        assert value["H4", zone, P, "", "", f"off_{k}"] == pytest.approx(off.loc[zone, k])
     within = (off.abs() <= 0.03).all(axis=1).sum()
-    assert value["H4", "ALL", "P", "", "", "within"] == within
-    assert value["H4", "ALL", "P", "", "", "reject"] == (within == 2)  # 8 of 10 zones: here both
+    assert value["H4", "ALL", P, "", "", "within"] == within
+    assert value["H4", "ALL", P, "", "", "reject"] == (within == 2)  # 8 of 10 zones: here both
 
     # battery: H5 and H6 again from the daily P&L, and the checks
     daily = pd.read_parquet(opened["data"] / "forecasts" / "test_v1" / "battery_daily.parquet")
     pnl = daily[daily["status"] == "ok"].pivot(index="delivery_date", columns="arm", values="pnl_eur").dropna() / 10
     assert len(pnl) == 15
-    for h, a, b in (("H5", "SP-COP-P", "SP-COP-A1_WX"), ("H6", "SP-COP-P", "DA-COP-P")):
+    for h, a, b in (("H5", f"SP-COP-{P}", "SP-COP-A1_WX"), ("H6", f"SP-COP-{P}", f"DA-COP-{P}")):
         x = pnl[a] - pnl[b]
         lo, hi = scoring.block_bootstrap_ci(x, np.ones(len(x)))
         got = [value[h, "", a, b, "", m] for m in ("diff_eur_mw_day", "ci_lo", "ci_hi", "reject")]
         np.testing.assert_allclose(got, [x.mean(), lo, hi, lo > 0])
-    assert value["H6", "", "SP-COP-P", "DA-COP-P", "", "reject"] == 1  # FCR pays 20-60 EUR/MW per block
+    assert value["H6", "", f"SP-COP-{P}", f"DA-COP-{P}", "", "reject"] == 1  # FCR pays 20-60 EUR/MW per block
     assert (value["checks"] == 0).all()
 
     # secondary: Benjamini-Hochberg over every p-value in the table
     second = out[out["table"] == "secondary"].pivot(index=["item", "zone", "model", "vs"], columns="metric",
                                                     values="value")
-    assert len(second) == 9 + 8 + 2 + 1 + 2  # GW 3 x (2 zones + pooled); DM P vs 8 others; weather 2; H6; energy 2
+    assert len(second) == 9 + 8 + 3 + 1 + 2  # GW 3 x (2 zones + pooled); DM P vs 8 others; weather 3; H6; energy 2
     assert second["p"].notna().all()  # so SP-COP's scenarios are not SP-IND's
     np.testing.assert_allclose(second["p_bh"], scoring.benjamini_hochberg(second["p"]))
 
@@ -368,8 +375,8 @@ def test_scenarios_are_those_the_bids_were_optimised_on(opened):
     days, px = [date(2026, 3, 29)], opened["prices"]  # the 23-hour day
     de = px[px["zone"] == "DE-LU"]
     fcr = pd.read_parquet(opened["data"] / "fcr" / "fcr_de_price.parquet")
-    fc = fake_forecast("P", scoring.days_between(VALIDATION[0], days[0]))
-    jobs, _ = stochastic.make_jobs(de, fcr, fc[fc["zone"] == "DE-LU"], days, {"SP-COP-P": ("SP-COP-", "P", "P")},
+    fc = fake_forecast(P, scoring.days_between(VALIDATION[0], days[0]))
+    jobs, _ = stochastic.make_jobs(de, fcr, fc[fc["zone"] == "DE-LU"], days, {f"SP-COP-{P}": ("SP-COP-", P, P)},
                                    stochastic.Config())
     bid = stochastic.solve_job(jobs[0])
     paths, w = final_test.scenarios(jobs[0])

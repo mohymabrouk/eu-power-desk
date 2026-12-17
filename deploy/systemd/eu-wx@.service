@@ -1,4 +1,4 @@
-# One job of the weather forecast (%i = forecast-wx | fit-wx | seed-wx): eu-forecast-wx.timer, eu-fit-wx.timer, seed-wx by hand.
+# One job of the weather forecast (%i = forecast-wx | forecast-c3 | fit-wx | seed-wx): the timers of the same names, seed-wx by hand.
 # Not an eu-daily@ instance because of the lock: with the shared one, a slow download at 11:07 could hold this job past
 # 11:30, and a slow weather bucket could hold up load and fcr. These jobs only read the live store and write their own files.
 [Unit]

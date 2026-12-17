@@ -18,9 +18,12 @@
 
 Arms: A4_NOCOV (price only) and A4_WX (+ the zone's weather). No twin of A3_WXT: it would be the slowest arm of all, and
 every variant is one more validation choice to report.
+A4_WX_FCR (--stage FCR): A4_WX for the 07:30 FCR decision, with the weather known then (12z run of D-2). Only the
+battery uses it, so it is made for the battery's zone alone and not scored.
 
-Run: uv run python -m eu_power_desk.a4 [--size small|base] [--warmup [--models M ...]]   (validation; the test window
-stays locked). Writes data/forecasts/a4_validation.parquet and data/scores/a4_validation_* (a4_base_* for base).
+Run: uv run python -m eu_power_desk.a4 [--size small|base] [--stage FCR] [--warmup [--models M ...]]   (validation; the
+test window stays locked). Writes data/forecasts/a4_validation.parquet and data/scores/a4_validation_* (a4_base_* for
+base, a4_fcr_* for --stage FCR).
 --warmup: scoring.WARMUP only -> data/forecasts/a4_warmup.parquet (not scored): A4_WX, or the arms in --models.
 """
 
@@ -28,7 +31,7 @@ from __future__ import annotations
 
 import argparse
 
-from . import a3
+from . import a3, battery
 from .common import setup_logging
 
 MODELS = {  # size -> (Hugging Face repo, commit); checked 2026-12-16
@@ -37,6 +40,7 @@ MODELS = {  # size -> (Hugging Face repo, commit); checked 2026-12-16
 }
 OPTIONS = {"cross_learning": False, "clip_nonnegative": False, "snap_integers": False}
 VARIANTS = {"NOCOV": "A3_NOCOV", "WX": "A3_WX"}  # each with the covariates of its A3 twin
+FCR = "A4_WX_FCR"
 
 
 class Chronos3:
@@ -67,7 +71,14 @@ def main() -> None:
     p.add_argument("--size", choices=list(MODELS), default="small", help="base needs a GPU")
     p.add_argument("--warmup", action="store_true", help="forecast scoring.WARMUP instead of validation (not scored)")
     p.add_argument("--models", nargs="+", help="with --warmup: the arms to run")
+    p.add_argument("--stage", choices=["DA", "FCR"], default="DA", help=f"FCR: {FCR}, {battery.ZONE} only, small only")
     args = p.parse_args()
+    if args.stage == "FCR":
+        if args.size != "small" or args.models:
+            p.error("--stage FCR takes neither --size nor --models")
+        a3.backtest({FCR: a3.ARMS["A3_WX"]}, load_pipeline(), "a4_fcr", args.warmup, setup_logging("a4"), FCR,
+                    stage="FCR", zones=[battery.ZONE])
+        return
     twins = arm_names(args.size)
     table = list(twins)
     nocov, wx = table

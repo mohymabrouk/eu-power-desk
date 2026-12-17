@@ -27,7 +27,7 @@ independent quarter-hours, and no FCR. Orders the battery cannot deliver at the 
 imbalance cost. Finished days are kept, so a rerun only solves what is missing.
 
 `final_test` is the one run on the locked test window. It refuses to start until the pre-registration is stamped, the code
-matches its hashes and every arm exists. `--rehearse` runs the same code on validation days.
+matches its hashes. `--rehearse` runs the same code on validation days.
 
 `website` builds a self-contained results page (`data/site/index.html`) from the aggregated score tables; it holds no prices
 or FCR results.
@@ -53,12 +53,14 @@ journalctl -u 'eu-daily@*' --since today                # what ran
 
 Weather forecast: a second forecast for tomorrow (A2_WX: LightGBM quantiles with ECMWF zone weather, raw and
 recalibrated) is issued in the morning, once the 00z ECMWF run is complete and before 11:30 Berlin. It has its own lock
-and decision log (`decision_log_wx.csv`); if the run is late there is none, and the afternoon forecast stands.
+and decision log (`decision_log_wx.csv`); if the run is late there is none, and the afternoon forecast stands. The headline
+model (A4_WX: Chronos-3 with the same weather) follows three minutes later, with its own stamp and log
+(`decision_log_c3.csv`).
 
 ```bash
 sudo systemctl start eu-wx@seed-wx.service              # once: past forecasts the recalibration learns from
 sudo systemctl start eu-wx@fit-wx.service               # first model; later ones are fitted on the first of each month
-sudo systemctl enable --now eu-fit-wx.timer eu-forecast-wx.timer
+sudo systemctl enable --now eu-fit-wx.timer eu-forecast-wx.timer eu-forecast-c3.timer
 journalctl -u 'eu-wx@*' --since today
 ```
 

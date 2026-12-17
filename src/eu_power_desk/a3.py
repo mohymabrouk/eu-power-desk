@@ -7,6 +7,8 @@ Chronos-3), so both models see identical covariates.
   their four quarter-hours. The context is the last CONTEXT steps up to 24:00 of D-1 (8192 = 85 days, the
   model's maximum), built only from prices public before 11:30 on D-1; the horizon is D's 92 / 96 / 100
   quarter-hours (no gap: D-1's prices are public on D-2 at 13:00);
+- stage="FCR": the same forecast for the 07:30 decision. The prices it may use are the same, the weather is that of the
+  FCR-stage panel (the 12z run of D-2);
 - a day is skipped when D-1 is not fully public by the decision (the context must end at 24:00 D-1);
 - each day is forecast on its own: several days go through the model in one batch, but Chronos-2 shares information
   only within one input (cross_learning is off by default; on, a later day's context would show the day's own prices).
@@ -88,12 +90,12 @@ def series(prices: pd.DataFrame) -> pd.DataFrame:
 
 
 def model_input(q: pd.DataFrame, d: date, holidays: set[date], context: int = CONTEXT, with_covariates=True,
-                wx: pd.DataFrame | None = None):
-    """The input for delivery day d, or None if D-1 is not fully public by the decision.
+                wx: pd.DataFrame | None = None, stage: str = "DA"):
+    """The input for delivery day d, or None if D-1 is not fully public by the decision of this stage.
 
     wx: one zone's weather (VARS, avail_nwp) indexed by event_ts. Returns (input dict, target index, latest
     available_ts used)."""
-    known = q[q["available_ts"] < decision_ts(d)]
+    known = q[q["available_ts"] < decision_ts(d, stage)]
     if not target_index(d - timedelta(days=1)).isin(known.index).all():
         return None
     idx = target_index(d)
@@ -102,7 +104,7 @@ def model_input(q: pd.DataFrame, d: date, holidays: set[date], context: int = CO
     item, used = {"target": ctx["price_eur_mwh"].to_numpy(dtype=float)}, ctx["available_ts"].max()
     past, future = (covariates(grid, holidays), covariates(idx, holidays)) if with_covariates else ({}, {})
     if wx is not None:
-        wx = wx[wx["avail_nwp"] < decision_ts(d)]  # days without a run compare False and stay NaN
+        wx = wx[wx["avail_nwp"] < decision_ts(d, stage)]  # days without a run compare False and stay NaN
         for part, steps in ((past, grid), (future, idx)):
             w = wx.reindex(steps)
             part.update({v: w[v].to_numpy(dtype=float) for v in VARS})
@@ -114,11 +116,11 @@ def model_input(q: pd.DataFrame, d: date, holidays: set[date], context: int = CO
 
 def run_zone(zone: str, prices: pd.DataFrame, holidays: set[date], days: list[date], pipeline,
              model: str = "A3", with_covariates: bool = True, context: int = CONTEXT,
-             wx: pd.DataFrame | None = None) -> tuple[pd.DataFrame, list]:
+             wx: pd.DataFrame | None = None, stage: str = "DA") -> tuple[pd.DataFrame, list]:
     q = series(prices)
     todo, skipped = [], []
     for d in days:
-        x = model_input(q, d, holidays, context, with_covariates, wx)
+        x = model_input(q, d, holidays, context, with_covariates, wx, stage)
         if x is None:
             skipped.append((zone, d))
         else:
@@ -135,7 +137,7 @@ def run_zone(zone: str, prices: pd.DataFrame, holidays: set[date], days: list[da
             r.insert(1, "zone", zone)
             r.insert(2, "delivery_date", d)
             r.insert(3, "event_ts", idx)
-            r.insert(4, "issued_ts", decision_ts(d))
+            r.insert(4, "issued_ts", decision_ts(d, stage))
             r.insert(5, "inputs_available_max", used)
             rows.append(r)
     fc = pd.concat(rows, ignore_index=True).sort_values(["delivery_date", "event_ts"], ignore_index=True) \
@@ -144,14 +146,14 @@ def run_zone(zone: str, prices: pd.DataFrame, holidays: set[date], days: list[da
 
 
 def run(prices: pd.DataFrame, days: list[date], pipeline=None, model: str = "A3", with_covariates: bool = True,
-        context: int = CONTEXT, weather: pd.DataFrame | None = None) -> tuple[pd.DataFrame, list]:
-    """One arm for every zone in `prices`. with_covariates: the calendar; weather: DA-stage panel rows
-    (features.load(with_weather=True)) to add the zone's weather. Returns (forecasts, skipped)."""
+        context: int = CONTEXT, weather: pd.DataFrame | None = None, stage: str = "DA") -> tuple[pd.DataFrame, list]:
+    """One arm for every zone in `prices`. with_covariates: the calendar; weather: this stage's panel rows
+    (features.load(stage=stage, with_weather=True)) to add the zone's weather. Returns (forecasts, skipped)."""
     scoring.assert_test_locked(days)
     if weather is not None:
         features.check_leakage(weather)
-        if set(weather["stage"]) != {"DA"}:
-            raise ValueError(f"weather panel stages {set(weather['stage'])}, expected DA")
+        if set(weather["stage"]) != {stage}:
+            raise ValueError(f"weather panel stages {set(weather['stage'])}, expected {stage}")
     pipeline = pipeline or load_pipeline()
     zones = sorted(prices["zone"].unique())
     cal = calendars.build(min(prices["delivery_date"]), max(days))
@@ -159,7 +161,7 @@ def run(prices: pd.DataFrame, days: list[date], pipeline=None, model: str = "A3"
     for z in zones:
         hol = set(cal.loc[(cal["zone"] == z) & cal["is_holiday"], "delivery_date"])
         wx = None if weather is None else weather[weather["zone"] == z].set_index("event_ts")[[*VARS, "avail_nwp"]]
-        fc, s = run_zone(z, prices[prices["zone"] == z], hol, days, pipeline, model, with_covariates, context, wx)
+        fc, s = run_zone(z, prices[prices["zone"] == z], hol, days, pipeline, model, with_covariates, context, wx, stage)
         out.append(fc)
         skipped += s
     out = [f for f in out if len(f)]
@@ -169,9 +171,11 @@ def run(prices: pd.DataFrame, days: list[date], pipeline=None, model: str = "A3"
 # ---------------------------------------------------------------- validation runs (shared with a4.py)
 
 def backtest(arms: dict[str, tuple[bool, bool]], pipeline, stem: str, warmup: bool, log, setup: str,
-             others: list[str], refs: list[str], pairs: list[tuple[str, str]] = ()) -> None:
+             others: list[str] = (), refs: list[str] = (), pairs: list[tuple[str, str]] = (), stage: str = "DA",
+             zones: list[str] | None = None) -> None:
     """Forecast every arm (model -> (calendar, weather)) on validation (or scoring.WARMUP), check and write
-    data/forecasts/<stem>_{validation,warmup}.parquet, then score it.
+    data/forecasts/<stem>_{validation,warmup}.parquet, then score it. zones: all unless given. Stage FCR is not scored
+    (it is an input of the battery, no arm of the price tests).
 
     others: stored models to score next to the arms; refs: those among them (after A0's floors) every arm is tested
     against; pairs: (model, reference) for the pooled DM and Holm over zones. Stored tables that do not exist yet are
@@ -181,9 +185,10 @@ def backtest(arms: dict[str, tuple[bool, bool]], pipeline, stem: str, warmup: bo
                              columns=["zone", "delivery_date", "event_ts", "resolution_min", "price_eur_mwh",
                                       "available_ts"])
     prices = prices[prices["delivery_date"] <= days[-1]]  # nothing after the window is needed (or allowed)
+    prices = prices[prices["zone"].isin(zones)] if zones else prices
     panel = None
     if any(wx for _, wx in arms.values()):
-        panel = features.load(("train", "validation"), "DA", with_weather=True)
+        panel = features.load(("train", "validation"), stage, with_weather=True)
         panel = panel.loc[panel["delivery_date"] <= days[-1],
                           ["zone", "stage", "delivery_date", "event_ts", "decision_ts", *VARS, "avail_nwp"]]
     zones, what = sorted(prices["zone"].unique()), "warmup" if warmup else "validation"
@@ -193,7 +198,7 @@ def backtest(arms: dict[str, tuple[bool, bool]], pipeline, stem: str, warmup: bo
         for z in zones:
             t = time.time()
             part, s = run(prices[prices["zone"] == z], days, pipeline, model, cal,
-                          weather=panel[panel["zone"] == z] if wx else None)
+                          weather=panel[panel["zone"] == z] if wx else None, stage=stage)
             parts.append(part)
             skipped += s
             log.info("%s %s: %d days, %.0f s", model, z, len(days) - len(s), time.time() - t)
@@ -206,7 +211,7 @@ def backtest(arms: dict[str, tuple[bool, bool]], pipeline, stem: str, warmup: bo
     log.info("REPORT forecast contract: %s", "all checks ok" if not problems else "; ".join(problems))
     if problems:
         raise SystemExit("forecast contract failed: " + "; ".join(problems))
-    if warmup:
+    if warmup or stage != "DA":
         return
 
     tables = [pd.read_parquet(OUT / "a0_validation.parquet", filters=[("model", "in", a0.REFERENCES)])]

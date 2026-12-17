@@ -142,18 +142,22 @@ def test_gap_mirrors_the_locked_test_window():
     assert scoring.WARMUP[1] == a2.GAP[1] and scoring.WARMUP[0] > features.FIRST_DAY
 
 
-def test_fcr_stage_forecast_is_issued_at_0730_without_the_0z_run(data):
-    """A2_WX_FCR: decision 07:30, the 12z D-2 run (public the evening before); the 00z D-1 run must not be used."""
-    w, prices, _ = data
+def fcr_panel(prices, w, morning):
+    """FCR-stage panel of the 12z D-2 runs (wind w, public the evening before); morning: the wind of the 00z D-1 runs."""
     base = features.build(prices, make_load(FIRST, LAST), ALL, stages=("FCR",))
     night = wx_table(w).assign(stage="FCR", available_ts=lambda f: f["available_ts"] - pd.Timedelta(hours=11))
-    both = lambda da: features.add_weather(base, pd.concat([night, da], ignore_index=True))  # noqa: E731
+    return features.add_weather(base, pd.concat([night, wx_table(morning)], ignore_index=True))
+
+
+def test_fcr_stage_forecast_is_issued_at_0730_without_the_0z_run(data):
+    """A2_WX_FCR: decision 07:30, the 12z D-2 run; the 00z D-1 run must not be used."""
+    w, prices, _ = data
     kw = dict(params=FAST, workers=1, with_weather=True, stage="FCR", name="A2_WX_FCR")
-    fc, skipped = a2.run(both(wx_table(w)), prices, DAYS, **kw)
+    fc, skipped = a2.run(fcr_panel(prices, w, w), prices, DAYS, **kw)
     assert skipped == [] and set(fc["model"]) == {"A2_WX_FCR"}
     assert (fc["issued_ts"] == fc["delivery_date"].map(lambda d: decision_ts(d, "FCR"))).all()
     assert (fc["inputs_available_max"] < fc["issued_ts"]).all()
-    other = a2.run(both(wx_table({k: 99.0 for k in w})), prices, DAYS, **kw)[0]
+    other = a2.run(fcr_panel(prices, w, {k: 99.0 for k in w}), prices, DAYS, **kw)[0]
     pd.testing.assert_frame_equal(fc, other)
     with pytest.raises(ValueError, match="stages"):
-        a2.run(both(wx_table(w)), prices, DAYS, params=FAST, workers=1, with_weather=True)
+        a2.run(fcr_panel(prices, w, w), prices, DAYS, params=FAST, workers=1, with_weather=True)

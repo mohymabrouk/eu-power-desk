@@ -7,10 +7,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from eu_power_desk import a1, a3, a4, scoring
+from eu_power_desk import a1, a3, a4, battery, scoring, stochastic
+from eu_power_desk.features import decision_ts
 from eu_power_desk.scoring import G21, QCOLS
 from test_a3 import CTX, FakeChronos
-from test_weather_arms import DAYS, panel_of, prices_from, wind
+from test_weather_arms import DAYS, fcr_panel, panel_of, prices_from, wind
 
 LEVELS = [0.001, 0.005, *(round(k / 100, 2) for k in range(1, 100)), 0.995, 0.999]  # Chronos-3's 103
 
@@ -71,6 +72,41 @@ def test_every_a4_arm_gets_the_inputs_of_its_a3_twin(data):
         assert len(two.calls) == len(three.calls) == 3
         for a, b in zip(two.calls, three.calls):
             np.testing.assert_equal(a, b)
+
+
+def test_fcr_version_is_issued_at_0730_without_the_0z_run(data):
+    """A4_WX_FCR: same prices as A4_WX, the weather of the 12z D-2 run; the 00z D-1 run must not be used."""
+    w, prices, panel = data
+    night = {d: v + 1 for d, v in w.items()}
+    runs = {}
+    for name, morning in (("fcr", w), ("other morning run", {k: 99.0 for k in w})):
+        fake = FakeChronos3()
+        runs[name] = a3.run(prices, DAYS, a4.Chronos3(fake), a4.FCR, False, CTX,
+                            weather=fcr_panel(prices, night, morning), stage="FCR"), fake.calls
+    (fc, skipped), calls = runs["fcr"]
+    np.testing.assert_equal(calls, runs["other morning run"][1])
+    assert skipped == [] and a1.checks(fc, DAYS, zones=1) == [] and set(fc["model"]) == {"A4_WX_FCR"}
+    assert (fc["issued_ts"] == fc["delivery_date"].map(lambda d: decision_ts(d, "FCR"))).all()
+    assert (fc["inputs_available_max"] < fc["issued_ts"]).all()
+    day_ahead = FakeChronos3()
+    a3.run(prices, DAYS, a4.Chronos3(day_ahead), "A4_WX", False, CTX, weather=panel)
+    for a, b in zip(calls, day_ahead.calls):
+        np.testing.assert_equal(a["target"], b["target"])
+        np.testing.assert_allclose(a["future_covariates"]["ws100"], b["future_covariates"]["ws100"] + 1)
+    with pytest.raises(ValueError, match="stages"):
+        a3.run(prices, DAYS, a4.Chronos3(fake), a4.FCR, False, CTX, weather=panel, stage="FCR")
+
+
+def test_the_command_makes_the_fcr_version_for_the_battery_zone_only(monkeypatch):
+    got = {}
+    monkeypatch.setattr(a4, "load_pipeline", lambda size="small": "pipeline")
+    monkeypatch.setattr(a3, "backtest", lambda arms, pipe, stem, warmup, *a, **kw: got.update(
+        arms=arms, stem=stem, warmup=warmup, **kw))
+    monkeypatch.setattr("sys.argv", ["a4", "--stage", "FCR", "--warmup"])
+    a4.main()
+    assert got == {"arms": {"A4_WX_FCR": (False, True)}, "stem": "a4_fcr", "warmup": True, "stage": "FCR",
+                   "zones": [battery.ZONE]}
+    assert stochastic.ARMS["A4_WX"] == ("A4_WX_FCR", "A4_WX")  # what it is for
 
 
 # ---------------------------------------------------------------- real weights (only if cached)

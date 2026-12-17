@@ -210,6 +210,7 @@ def test_heartbeat_is_marked_only_when_it_reached_telegram(tmp_path, monkeypatch
 @pytest.mark.parametrize("job, handler, morning, afternoon", [
     ("forecast", "forecast_job", D, D + timedelta(days=1)), ("fit-wx", "fit_wx_job", D, D + timedelta(days=1)),
     ("seed-wx", "seed_wx_job", D, D + timedelta(days=1)), ("forecast-wx", "forecast_wx_job", D, D),
+    ("forecast-c3", "forecast_c3_job", D, D),
     ("seed-bids", "seed_bids_job", D, D + timedelta(days=1)), ("bid-fcr", "bid_job", ("FCR", D), ("FCR", D)),
     ("bid-da", "bid_job", ("DA", D), ("DA", D))])
 def test_each_job_gets_its_delivery_day(monkeypatch, job, handler, morning, afternoon):

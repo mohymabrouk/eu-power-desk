@@ -86,7 +86,8 @@ from .settle import DEFAULT_RULE, DT_H, PHI, RULES, Asset, Bid, FcrRule, deliver
 
 VERSION = 1  # part of every bid's hash: raise it when the scenarios or the optimiser change
 ARMS = {  # name -> (forecast at the FCR decision, forecast at the DA decision); recalibrated only where recal.py's rule
-    # asks for it. SP-COP-A1 is the research spec's SP-COP-LEAR; A2_WX vs A1 is the main comparison.
+    # asks for it. SP-COP-A1 is the research spec's SP-COP-LEAR; A4_WX (headline model) vs A1_WX is the main comparison.
+    "A4_WX": ("A4_WX_FCR", "A4_WX"),
     "A2_WX": ("A2_WX_FCR_CAL", "A2_WX_CAL"),
     "A1": ("A1", "A1"),
     "A3_NOCOV": ("A3_NOCOV", "A3_NOCOV"),

@@ -20,7 +20,9 @@ Weather forecast, next to the one above and independent of it (live_weather.py; 
                                run of D-1 is complete in the bucket; does nothing once D is issued on time. No run, no
                                weather forecast: the 14:22 forecast stands
   seed-wx      once, by hand   A2_WX's earlier out-of-sample forecasts, which the recalibration learns from
-These jobs only read the live store; they write forecast_wx_*.csv files and decision_log_wx.csv.
+  forecast-c3  08:43 .. 11:23  every 10 min: A4_WX (Chronos-3 with weather, the headline model) for D from the same run,
+                               after forecast-wx (same lock), with its own file, stamp and log (decision_log_c3.csv)
+These jobs only read the live store; they write forecast_wx_*.csv / forecast_c3_*.csv files and their decision logs.
 
 Battery bids for DE-LU, simulated, two strategies side by side (live_battery.py: fallbacks, files; own lock, own log):
   bid-fcr      05:17, 05:47, 06:17, 06:47   FCR MW for D from the 14:22 forecast, decision 07:30 on D-1
@@ -77,6 +79,7 @@ FCR_BLOCKS = 6
 HISTORY_DAYS = 70  # A0 needs D-7 plus 28 days of errors at lag 7 (35 days); the rest is slack
 CHRONOS_DAYS = a3.CONTEXT // 96 + 2  # Chronos-2's context: 8192 quarter-hours = 85.3 days
 WX_MODEL = "A2_WX"  # + "_CAL" recalibrated: the weather forecast (live_weather.py)
+C3_MODEL, C3_LOG = "A4_WX", "decision_log_c3.csv"  # Chronos-3 with weather, the headline model
 WX_ALERT_FROM = (11, 0)  # Berlin; before this, an ECMWF run that is not complete yet is normal
 BID_LOG = "decision_log_bids.csv"
 _pipeline = None
@@ -404,27 +407,56 @@ def fit_wx_job(d: date, log) -> list[str]:
 
 
 def forecast_wx_job(d: date, log) -> list[str]:
-    """One attempt at the weather forecast for d. Errors become alerts (once each): the timer tries again."""
+    return one_attempt("forecast-wx", _forecast_wx, "decision_log_wx.csv", d, log)
+
+
+def forecast_c3_job(d: date, log) -> list[str]:
+    return one_attempt("forecast-c3", _forecast_c3, C3_LOG, d, log)
+
+
+def one_attempt(name: str, attempt, log_name: str, d: date, log) -> list[str]:
+    """One attempt at a weather forecast for d, if it is still missing and can still be on time. Errors become alerts
+    (once each): the timer tries again."""
+    if now_utc() >= decision_ts(d):
+        log.info("%s %s: the decision time has passed, nothing to do", name, d)
+        return []
+    if issued(d, log_name):
+        log.info("%s %s: already issued on time for every zone, nothing to do", name, d)
+        return []
     try:
-        alerts = _forecast_wx(d, log)
+        alerts = attempt(d, log)
     except Exception as e:
-        log.error("forecast-wx %s failed:\n%s", d, redact(traceback.format_exc()))
-        alerts = [f"forecast-wx {d}: FAILED ({redact(f'{type(e).__name__}: {e}')[:300]})"]
+        log.error("%s %s failed:\n%s", name, d, redact(traceback.format_exc()))
+        alerts = [f"{name} {d}: FAILED ({redact(f'{type(e).__name__}: {e}')[:300]})"]
     for a in alerts:
-        log.warning("forecast-wx: %s", a)
+        log.warning("%s: %s", name, a)
     return [a for a in alerts if first_time(a)]
+
+
+def run_columns(run: dict) -> dict:
+    """Which ECMWF run a forecast used, for its decision log."""
+    return {"run_id": f"{run['run_date']:%Y%m%d}_{run['cycle']:02d}z", "run_published_ts": run["available_ts"].isoformat(),
+            "run_fetched_ts": run["ingested_ts"].isoformat()}
+
+
+def _forecast_c3(d: date, log) -> list[str]:
+    from . import a4, live_weather as lw
+
+    deadline = decision_ts(d)
+    run = lw.get_run(d, "DA", log)
+    if not run["complete"]:
+        log.info("forecast-c3 %s: no complete 00z run yet (%s)", d, run["problem"])  # forecast-wx alerts if it stays so
+        return []
+    fc, skipped = lw.forecast_chronos(d, run, asof_prices(deadline), a4.load_pipeline())
+    if now_utc() >= deadline:
+        return [f"forecast-c3 {d}: MISSED, ready only after the decision time"]
+    return issue(fc, d, "forecast-c3", [C3_MODEL], len(skipped), C3_LOG, log, run_columns(run))
 
 
 def _forecast_wx(d: date, log) -> list[str]:
     from . import live_weather as lw
 
     deadline = decision_ts(d)
-    if now_utc() >= deadline:
-        log.info("forecast-wx %s: the decision time has passed, nothing to do", d)
-        return []
-    if issued(d, "decision_log_wx.csv"):
-        log.info("forecast-wx %s: already issued on time for every zone, nothing to do", d)
-        return []
     prices = asof_prices(deadline)
     meta, alerts = lw.month_model(d, prices, log, time_left=deadline - pd.Timestamp(now_utc()))
     if meta is None:
@@ -451,9 +483,7 @@ def _forecast_wx(d: date, log) -> list[str]:
                       "raw model only")
     if now_utc() >= deadline:
         return alerts + [f"forecast-wx {d}: MISSED, ready only after the decision time; the 14:22 forecast stands"]
-    extra = {"pca_id": meta["pca_id"], "refit_day": meta["refit_day"],
-             "run_id": f"{run['run_date']:%Y%m%d}_{run['cycle']:02d}z", "run_published_ts": run["available_ts"].isoformat(),
-             "run_fetched_ts": run["ingested_ts"].isoformat()}
+    extra = {"pca_id": meta["pca_id"], "refit_day": meta["refit_day"], **run_columns(run)}
     return alerts + issue(fc, d, "forecast-wx", [WX_MODEL], len(entsoe.ZONES) - zones, "decision_log_wx.csv", log, extra)
 
 
@@ -699,17 +729,18 @@ def score_log(dl: pd.DataFrame, actual: pd.DataFrame, scores_path: Path, log) ->
 
 
 def score_job(log, upgrade: bool = True) -> tuple[list[str], str]:
-    """Score the forecasts of both decision logs, settle the battery bids. Returns (alerts, heartbeat text)."""
+    """Score the forecasts of all decision logs, settle the battery bids. Returns (alerts, heartbeat text)."""
     dl, actual, scores_path = read_log(), asof_prices(), LIVE / "scores.csv"
     score_log(dl, actual, scores_path, log)
-    alerts, wx_line, bid_line = [], "", ""
-    try:  # the weather forecast must never cost the main record its scores or the heartbeat
-        wx = read_log("decision_log_wx.csv")
-        score_log(wx, actual, scores_path, log)
-        wx_line = wx_heartbeat(wx, scores_path)
-    except Exception as e:
-        log.error("score: weather forecast failed:\n%s", redact(traceback.format_exc()))
-        alerts.append(f"score: weather forecast not scored ({redact(f'{type(e).__name__}: {e}')[:200]})")
+    alerts, lines, bid_line = [], [], ""
+    for what, name in (("weather forecast", "decision_log_wx.csv"), ("Chronos-3 forecast", C3_LOG)):
+        try:  # none of them may cost the main record its scores or the heartbeat
+            more = read_log(name)
+            score_log(more, actual, scores_path, log)
+            lines.append(wx_heartbeat(more, scores_path, what))
+        except Exception as e:
+            log.error("score: %s failed:\n%s", what, redact(traceback.format_exc()))
+            alerts.append(f"score: {what} not scored ({redact(f'{type(e).__name__}: {e}')[:200]})")
     try:  # nor may the battery bids
         more, bid_line = settle_bids(actual, log)
         alerts += more
@@ -717,13 +748,13 @@ def score_job(log, upgrade: bool = True) -> tuple[list[str], str]:
         log.error("score: battery bids failed:\n%s", redact(traceback.format_exc()))
         alerts.append(f"score: battery bids not settled ({redact(f'{type(e).__name__}: {e}')[:200]})")
     if upgrade:
-        for ots in sorted((LIVE / "forecasts").glob("*/*.csv.ots"))[-28:]:  # two files a day
+        for ots in sorted((LIVE / "forecasts").glob("*/*.csv.ots"))[-42:]:  # three files a day
             csv = ots.with_suffix("")
             try:
                 stamp.ots_upgrade(csv, log=log)
             except Exception as e:
                 alerts.append(f"ots upgrade {csv.name}: {redact(str(e))[:150]}")
-    return alerts, "\n".join(x for x in (heartbeat(dl, scores_path), wx_line, bid_line) if x)
+    return alerts, "\n".join(x for x in (heartbeat(dl, scores_path), *lines, bid_line) if x)
 
 
 def live_record(dl: pd.DataFrame) -> tuple[date, list[date], list[date]]:
@@ -745,14 +776,14 @@ def latest_crps(dl: pd.DataFrame, scores_path: Path) -> str:
     return f"CRPS {d}, mean of zones: " + ", ".join(f"{m} {v:.2f}" for m, v in mean.items())
 
 
-def wx_heartbeat(dl: pd.DataFrame, scores_path: Path) -> str:
-    """One heartbeat line for the weather forecast; '' before its first day."""
+def wx_heartbeat(dl: pd.DataFrame, scores_path: Path, what: str) -> str:
+    """One heartbeat line for a morning forecast; '' before its first day."""
     if dl.empty:
         return ""
     first, days, missed = live_record(dl)
     d = tomorrow()
     last = best_on_time(dl).query("delivery_date == @d")
-    parts = [f"weather forecasts since {first}: {len(days) - len(missed)}/{len(days)} on time",
+    parts = [f"{what}s since {first}: {len(days) - len(missed)}/{len(days)} on time",
              f"{d}: margin {float(last['margin_s'].iloc[0]) / 60:.0f} min, {last['zones_complete'].iloc[0]}/10 zones"
              if len(last) else f"{d}: none on time",
              latest_crps(dl, scores_path)]
@@ -788,7 +819,7 @@ def mark_heartbeat() -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description="daily live jobs")
     p.add_argument("job", choices=["prices", "load", "fcr", "forecast", "score", "fit-wx", "forecast-wx", "seed-wx",
-                                   "bid-fcr", "bid-da", "seed-bids"])
+                                   "forecast-c3", "bid-fcr", "bid-da", "seed-bids"])
     p.add_argument("--day", type=date.fromisoformat, help="delivery day (default: tomorrow, Berlin)")
     p.add_argument("--no-notify", action="store_true", help="log alerts instead of sending them")
     a = p.parse_args()
@@ -807,6 +838,8 @@ def main() -> None:
             alerts = forecast_job(d, log)
         elif a.job == "forecast-wx":
             alerts = forecast_wx_job(d, log)
+        elif a.job == "forecast-c3":
+            alerts = forecast_c3_job(d, log)
         elif a.job == "fit-wx":
             alerts = fit_wx_job(d, log)
         elif a.job == "seed-wx":

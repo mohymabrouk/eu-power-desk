@@ -5,7 +5,7 @@ Run: uv run python -m eu_power_desk.final_test                  the test, only a
                                                         the same code on validation days, written to data/rehearsal/
 
 The test is refused unless: results/test_v1.parquet does not exist; scoring.assert_test_locked opens the whole window;
-the pre-registration is no draft, its code hashes are those of the files here, and every arm it needs is in ARMS. Then:
+the pre-registration is no draft, and its code hashes are those of the files here. Then:
 every arm forecasts the window with the settings of validation (the modules' own run functions) -> the H1-H4 tables, the
 secondary tests and the battery (H5, H6) -> results/test_v1.parquet and .log, written before any score is shown. Both
 hold publishable numbers only; everything else stays in data/forecasts/test_v1/. A finished table there is never made
@@ -13,8 +13,7 @@ again, so after a crash the same command goes on where it stopped; what changed 
 
 A rehearsal cannot reach the test window: its days must be validation days, every table is cut at its last day when it
 is read, and a table with a later row stops the run. It also says how far its forecasts are from the stored validation
-tables (equal if it starts on the first validation day, as refits are counted from the first day). Arms that do not
-exist yet are played by STAND_INS, in rehearsals only.
+tables (equal if it starts on the first validation day, as refits are counted from the first day).
 
 What differs from validation:
 - History. Recalibration (last 91 days) and the copula correlation (all 15-min days so far, from 2025-10-01) start from
@@ -27,8 +26,8 @@ What differs from validation:
   270 in those four zones, in the pooled tests and for the battery, 275 elsewhere. A missing forecast with no such
   reason stops the run.
 - The price floor is -500 EUR/MWh until 2026-05-28 and -600 after; quantiles are cut at the limits of their own day.
-- Run time about 5-6 h on the server plus P, P_FCR and P_noNWP; nothing heavy should run next to it (a battery solve
-  that reaches its time limit falls back to the deterministic bid, which is counted).
+- Run time about 15 h on the server (Chronos-3 with weather 5.5, Chronos-2 with weather 3.5); nothing heavy should run
+  next to the battery part (a solve that reaches its time limit falls back to the deterministic bid, which is counted).
 """
 
 from __future__ import annotations
@@ -40,7 +39,7 @@ import re
 import shutil
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from functools import cached_property, partial
 from pathlib import Path
@@ -56,15 +55,17 @@ from .scoring import QCOLS
 
 RESULTS = ROOT / "results"
 NAME = "test_v1"
-P, REFERENCE = "P", "A1_WX"  # the headline model and the regression it must beat (same weather, user 2026-12-16)
-HYPOTHESES = {"H1": (P, REFERENCE), "H2": (P, "A4_WX"), "H3": (P, "P_noNWP")}  # (model, against): Holm over zones
-SCORED = ["A0", "A0_EPF", "A1", "A1_WX", "A2", "A2_CAL", "A2_WX", "A2_WX_CAL", "A3_NOCOV", "A4_WX", "P_noNWP", P]
-WEATHER_EFFECT = [("A1_WX", "A1"), ("A2_WX", "A2")]  # secondary, pooled
+P = "A4_WX"  # the headline model: Chronos-3 small, zero-shot, with the zone weather (user 2026-12-17)
+REFERENCE = "A1_WX"  # the regression it must beat (same weather, user 2026-12-16)
+HYPOTHESES = {  # (model, against): Holm over zones
+    "H1": (P, REFERENCE), "H2": (P, "A3_WX"),  # the previous model generation, same inputs
+    "H3": (P, "A4_NOCOV")}  # the same model without the weather
+SCORED = ["A0", "A0_EPF", "A1", "A1_WX", "A2", "A2_CAL", "A2_WX", "A2_WX_CAL", "A3_NOCOV", "A3_WX", "A4_NOCOV", P]
+WEATHER_EFFECT = [("A1_WX", "A1"), ("A2_WX", "A2"), ("A3_WX", "A3_NOCOV")]  # secondary, pooled
 PAIRS = {  # battery arm -> (forecast at the FCR decision 07:30, forecast at the day-ahead decision 11:30)
-    P: ("P_FCR", P), **{x: stochastic.ARMS[x] for x in ("A1_WX", "A1", "A2_WX", "A3_NOCOV")}, "A0_EPF": ("A0_EPF",) * 2}
+    **{x: stochastic.ARMS[x] for x in (P, "A1_WX", "A1", "A2_WX", "A3_NOCOV")}, "A0_EPF": ("A0_EPF",) * 2}
 SP_COP = (P, REFERENCE)  # the stochastic programme; the other pairs run the deterministic one (for Kendall's tau)
 H5, H6 = (f"SP-COP-{P}", f"SP-COP-{REFERENCE}"), (f"SP-COP-{P}", f"DA-COP-{P}")  # H6: against no FCR at all
-STAND_INS = {P: "A2_WX_CAL", "P_FCR": "A2_WX_FCR_CAL", "P_noNWP": "A2_CAL"}  # rehearsals only
 PERIODS = {"Mar-May": (date(2026, 3, 1), date(2026, 5, 31)), "Jun-Nov": (date(2026, 6, 1), date(2026, 11, 30)),
            "before the ECMWF packing change": (date(2026, 3, 1), date(2026, 10, 20)),
            "after the ECMWF packing change": (date(2026, 10, 21), date(2026, 11, 30))}
@@ -138,11 +139,11 @@ def lightgbm(x: Run, name: str, weather: bool, stage: str = "DA") -> pd.DataFram
                   name=name)[0]
 
 
-def chronos(x: Run, name: str, inputs: str, pipeline=None) -> pd.DataFrame:
+def chronos(x: Run, name: str, inputs: str, pipeline=None, stage: str = "DA") -> pd.DataFrame:
     """A zero-shot Chronos arm with the covariates of a3.ARMS[inputs]; pipeline: Chronos-2 unless given."""
     calendar, weather = a3.ARMS[inputs]
-    panel = x.panel(weather=True) if weather else None
-    return a3.run(x.prices, x.days, pipeline, model=name, with_covariates=calendar, weather=panel)[0]
+    panel = x.panel(stage, weather=True) if weather else None
+    return a3.run(x.prices, x.days, pipeline, model=name, with_covariates=calendar, weather=panel, stage=stage)[0]
 
 
 ARMS = {  # every arm that exists; <name>_CAL is recal.py on top of it
@@ -155,21 +156,10 @@ ARMS = {  # every arm that exists; <name>_CAL is recal.py on top of it
     "A2_WX_FCR": Arm("a2_weather_fcr", lambda x: lightgbm(x, "A2_WX_FCR", weather=True, stage="FCR")),
     "A3_NOCOV": Arm("a3", lambda x: chronos(x, "A3_NOCOV", "A3_NOCOV")),
     "A3_WX": Arm("a3_weather", lambda x: chronos(x, "A3_WX", "A3_WX")),
-    "A4_WX": Arm("a4", lambda x: chronos(x, "A4_WX", a4.arm_names()["A4_WX"], a4.load_pipeline())),
+    **{m: Arm("a4", partial(lambda x, m, twin: chronos(x, m, twin, a4.load_pipeline()), m=m, twin=twin))
+       for m, twin in a4.arm_names().items()},
+    a4.FCR: Arm("a4_fcr", lambda x: chronos(x, a4.FCR, "A3_WX", a4.load_pipeline(), stage="FCR")),
 }
-
-
-def built(name: str) -> bool:
-    return name.removesuffix("_CAL") in ARMS
-
-
-def resolve(name: str, rehearsal: bool) -> str:
-    """The arm that plays `name`: itself, or in a rehearsal its stand-in while it does not exist."""
-    if built(name):
-        return name
-    if rehearsal:
-        return STAND_INS[name]
-    raise RuntimeError(f"arm {name} is not built")
 
 
 def days_without_reason(fc: pd.DataFrame, run: Run) -> list[tuple[str, date]]:
@@ -250,7 +240,6 @@ def tidy(table: str, df: pd.DataFrame, **columns: str) -> pd.DataFrame:
 
 def price_tests(run: Run, forecasts: dict[str, pd.DataFrame], report) -> tuple[dict, pd.DataFrame, list[dict]]:
     """Everything about the price forecasts. Returns (tables for the results, daily losses, secondary p-values)."""
-    role = partial(resolve, rehearsal=run.rehearsal)
     actual = run.prices[run.prices["delivery_date"].isin(run.days)]
     res = scoring.evaluate(pd.concat(forecasts.values(), ignore_index=True), actual, run.days,
                            references=["A0", "A0_EPF", "A1", REFERENCE])
@@ -266,32 +255,32 @@ def price_tests(run: Run, forecasts: dict[str, pd.DataFrame], report) -> tuple[d
         POOLED=losses["POOLED"].mean()).sort_values("POOLED").round(2).to_string())
 
     for h, (m, ref) in HYPOTHESES.items():
-        t = scoring.compare(daily, role(m), role(ref))
+        t = scoring.compare(daily, m, ref)
         t["reject"] = np.where(t["zone"] == "POOLED", t["p_better"], t["p_holm"]) <= ALPHA
         tables[h] = tidy(h, t)
         zones = t[t["zone"] != "POOLED"]
-        report(f"{h}: {role(m)} better than {role(ref)}, Holm-significant in {zones['reject'].sum()} of {len(zones)} "
+        report(f"{h}: {m} better than {ref}, Holm-significant in {zones['reject'].sum()} of {len(zones)} "
                f"zones (p_better one-sided EWC test, p_better_nw Newey-West + HLN; POOLED is a single test"
                f"{', the headline' if h == 'H1' else ''}):\n{t.round(4).to_string(index=False)}")
 
-    cov = summary[summary["model"] == role(P)].set_index("zone")
+    cov = summary[summary["model"] == P].set_index("zone")
     off = pd.DataFrame({k: cov[f"cov_{k}"] - nominal for k, (_, _, nominal) in scoring.INTERVALS.items()})
     within = (off.abs() <= H4_TOLERANCE + 1e-12).all(axis=1)
     need = int(np.ceil(H4_SHARE * len(within) - 1e-9))
     h4 = off.add_prefix("off_").assign(within=within).reset_index()
     h4 = pd.concat([h4, pd.DataFrame({"zone": ["ALL"], "within": [within.sum()], "reject": [within.sum() >= need]})])
-    tables["H4"] = tidy("H4", h4.assign(model=role(P)))
+    tables["H4"] = tidy("H4", h4.assign(model=P))
     cols = [f"cov_{k}{s}" for k in scoring.INTERVALS for s in ("", "_lo", "_hi")]
-    report(f"H4: PI80 and PI90 of {role(P)} within {100 * H4_TOLERANCE:.0f} pp in {within.sum()} of {len(within)} "
+    report(f"H4: PI80 and PI90 of {P} within {100 * H4_TOLERANCE:.0f} pp in {within.sum()} of {len(within)} "
            f"zones (needs {need}): {'yes' if within.sum() >= need else 'no'}; 95% CIs from 7-day blocks:\n"
            f"{cov[cols].assign(within=within).round(3).to_string()}")
 
-    main_pairs = [(role(m), role(r)) for m, r in HYPOTHESES.values()]
+    main_pairs = list(HYPOTHESES.values())
     secondary = [{"item": "GW", "zone": z, "model": m, "vs": r, "p": scoring.gw_test(w[r], w[m])["p"]}
                  for m, r in main_pairs for z, w in losses.items()]
     w = losses["POOLED"]
     secondary += [{"item": "DM", "zone": "POOLED", "model": m, "vs": r, "p": scoring.ewc_test(w[r], w[m])["p_b_better"]}
-                  for m, r in dict.fromkeys([*((role(P), x) for x in models if x != role(P)), *WEATHER_EFFECT])
+                  for m, r in dict.fromkeys([*((P, x) for x in models if x != P), *WEATHER_EFFECT])
                   if (m, r) not in main_pairs]
 
     mcs = pd.concat([scoring.model_confidence_set(w).assign(zone=z) for z, w in losses.items()], ignore_index=True)
@@ -331,8 +320,7 @@ def scenarios(job: dict) -> tuple[np.ndarray, np.ndarray]:
 def battery_tests(run: Run, forecasts: dict[str, pd.DataFrame], losses: pd.DataFrame, report, log):
     """The battery arms on DE-LU, settled on realised prices. losses: daily CRPS. Returns (tables, secondary p-values,
     failed checks)."""
-    zone, days = battery.ZONE, run.days
-    pairs = {x: tuple(resolve(m, run.rehearsal) for m in pair) for x, pair in PAIRS.items()}
+    zone, days, pairs = battery.ZONE, run.days, PAIRS
     prices, fcr = (run.checked(x) for x in battery.load_market(stochastic.HISTORY_FROM, days[-1]))
     cols = ["model", "delivery_date", "event_ts", "inputs_available_max", *QCOLS]
     parts = [forecasts[m].loc[forecasts[m]["zone"] == zone, cols] for m in {m for p in pairs.values() for m in p}]
@@ -442,13 +430,6 @@ def changed_since_prereg() -> list[str]:
     return sorted({f for f, sha in listed if now.get(f) != sha}) if listed else ["no code hash found"]
 
 
-def needed(rehearsal: bool) -> tuple[list[str], list[str]]:
-    """(arms to score, arms only the battery needs), stand-ins resolved."""
-    scored = list(dict.fromkeys(resolve(m, rehearsal) for m in SCORED))
-    bat = dict.fromkeys(resolve(m, rehearsal) for pair in PAIRS.values() for m in pair)
-    return scored, [m for m in bat if m not in scored]
-
-
 def open_the_test() -> None:
     """Every condition of the one run; raises at the first that fails."""
     if (RESULTS / f"{NAME}.parquet").exists():
@@ -456,9 +437,6 @@ def open_the_test() -> None:
     scoring.assert_test_locked(scoring.days_between(*scoring.TEST))
     if stamp.DRAFT in scoring.PREREG.read_text(encoding="utf-8"):
         raise RuntimeError(f"{scoring.PREREG.name} is still a draft")
-    missing = [m for m in {*SCORED, *(m for p in PAIRS.values() for m in p)} if not built(m)]
-    if missing:
-        raise RuntimeError(f"arms not built: {sorted(missing)}")
     changed = changed_since_prereg()
     if changed:
         raise RuntimeError(f"code differs from the pre-registration: {changed}")
@@ -480,9 +458,10 @@ def preflight(run: Run, arms: list[str], report) -> None:
     if n != len(run.days) or max(no_wx.values(), default=0) > allowed:
         problems.append(f"weather panel has {n} of {len(run.days)} days, days without a run: {no_wx}")
     learn = {a.removesuffix("_CAL") for a in arms if a.endswith("_CAL")}  # recalibration, then the correlations
-    learn |= {resolve(m, run.rehearsal) for x in SP_COP for m in PAIRS[x]}
+    learn |= {m for x in SP_COP for m in PAIRS[x]} if battery.ZONE in run.zones else set()
     for m in sorted(learn):
-        before = set(run.stored(m, [run.zones[0]])["delivery_date"])
+        zone = battery.ZONE if battery.ZONE in run.zones else run.zones[0]
+        before = set(run.stored(m, [zone])["delivery_date"])
         recent = sum(d in before for d in scoring.days_between(run.days[0] - timedelta(days=recal.WINDOW), run.days[0]))
         if recent < (recal.MIN_DAYS if run.rehearsal else recal.WINDOW):
             problems.append(f"{m} has stored forecasts for {recent} of the {recal.WINDOW} days before {run.days[0]}")
@@ -505,17 +484,15 @@ def execute(run: Run, log) -> list[str]:
     """Forecasts, tests, results files. Returns the battery checks that failed."""
     began, lines = time.perf_counter(), []
     report = lines.append
-    scored, extra = needed(run.rehearsal)
+    extra = [m for m in dict.fromkeys(m for pair in PAIRS.values() for m in pair) if m not in SCORED]
+    extra = extra if battery.ZONE in run.zones else []  # forecasts of 07:30: the battery alone reads them, in its zone
     kind = "REHEARSAL on validation days" if run.rehearsal else "FINAL TEST"
     report(f"{kind}: {run.days[0]} .. {run.days[-1]} ({len(run.days)} days), zones {run.zones}")
     report(f"pre-registration {scoring.PREREG.name}: sha256 {stamp.sha256_file(scoring.PREREG)}, "
            f"{stamp.ots_status(scoring.PREREG)}; files that differ from it: {changed_since_prereg() or 'none'}")
-    played = {m: resolve(m, run.rehearsal) for m in [*SCORED, "P_FCR"] if not built(m)}
-    if played:
-        report(f"arms that do not exist yet, played by others: {played}")
-    preflight(run, scored + extra, report)
+    preflight(run, SCORED + extra, report)
 
-    start, now = run.folder / "start.json", fingerprint(scored + extra)
+    start, now = run.folder / "start.json", fingerprint(SCORED + extra)
     if start.exists():
         before = json.loads(start.read_text())
         changed = sorted(k for k in before.keys() | now.keys() if before.get(k) != now.get(k))
@@ -524,14 +501,15 @@ def execute(run: Run, log) -> list[str]:
     else:
         write_bytes_atomic(start, json.dumps(now, indent=1).encode())
 
-    forecasts = {m: forecast(run, m, log) for m in scored + extra}
+    scope = dict.fromkeys(SCORED, run) | dict.fromkeys(extra, replace(run, zones=[battery.ZONE]))
+    forecasts = {m: forecast(x, m, log) for m, x in scope.items()}
     if run.rehearsal:
-        gap = {m: distance_to_stored(run, m, fc) for m, fc in forecasts.items()}
+        gap = {m: distance_to_stored(scope[m], m, fc) for m, fc in forecasts.items()}
         report(f"largest difference to the stored validation forecasts, EUR/MWh: {json.dumps(gap)}")
         log.info(lines[-1])
     tables_sha = {m: stamp.sha256_file(run.folder / f"{m}.parquet") for m in forecasts}
     report("forecast tables (sha256): " + json.dumps(tables_sha))
-    tables, daily, secondary = price_tests(run, {m: forecasts[m] for m in scored}, report)
+    tables, daily, secondary = price_tests(run, {m: forecasts[m] for m in SCORED}, report)
     write_parquet(daily, run.folder / "daily_losses.parquet")
     log.info("price forecasts scored, %.0f s since the start", time.perf_counter() - began)
     failed = []
