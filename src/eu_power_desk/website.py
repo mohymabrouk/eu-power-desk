@@ -4,22 +4,26 @@ Publishable numbers only: CRPS, coverage and P&L averaged over days, and the liv
 over the zones). No ENTSO-E price, no FCR result, no forecast value is read: the inputs are score tables and decision logs.
 Every number on the page comes from those tables, so a rerun after a new result updates the page.
 
-A draft until the final test has run: the banner says so, and the output stays under data/ (never committed).
+Validation results until results/test_v1.parquet exists, the final test's from then on. The banner says which, and the
+output stays under data/ (never committed).
 
 Run: uv run python -m eu_power_desk.website
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import date
 from html import escape
+from pathlib import Path
 
 import pandas as pd
 
 from . import scoring
-from .common import BERLIN, DATA, setup_logging, write_bytes_atomic
+from .common import BERLIN, DATA, ROOT, setup_logging, write_bytes_atomic
 
 OUT = DATA / "site" / "index.html"
+TEST_RESULTS = ROOT / "results" / "test_v1.parquet"
 NAIVE = "A0_EPF"
 # model -> (name on the page, uses weather); only the models found in the score tables are shown
 MODELS = {
@@ -34,12 +38,23 @@ MODELS = {
     "A2_WX_CAL": ("Boosted trees with weather, corrected bands", True),
 }
 STRATEGIES = {
-    "SP-COP-A2_WX": ("50 price scenarios, boosted trees with weather", True),
-    "PTO-A2_WX": ("Single forecast, boosted trees with weather", True),
+    "SP-COP-A4_WX": ("50 price scenarios, Chronos-3 with weather", True),
     "PTO-A4_WX": ("Single forecast, Chronos-3 with weather", True),
+    "PTO-A2_WX": ("Single forecast, boosted trees with weather", True),
+    "SP-COP-A1_WX": ("50 price scenarios, regression with weather", True),
+    "PTO-A1_WX": ("Single forecast, regression with weather", True),
     "PTO-A3_NOCOV": ("Single forecast, Chronos-2 without weather", False),
     "PTO-A1": ("Single forecast, regression without weather", False),
     "FCR-MAX": ("Reserve market only, no price forecast", False),
+}
+BETTER_FORECAST, SCENARIOS = ("SP-COP-A4_WX", "SP-COP-A1_WX"), ("SP-COP-A4_WX", "PTO-A4_WX")  # what the text compares
+CLAIMS = {  # hypothesis of the test plan -> in plain words
+    "H1": "Chronos-3 with weather beats the regression with the same weather",
+    "H2": "It beats the previous Chronos on the same inputs",
+    "H3": "Weather lowers its error",
+    "H4": "Its 80% and 90% bands are right to within 3 points in at least 8 of 10 zones",
+    "H5": "The battery earns more with it than with the regression",
+    "H6": "Offering reserve earns more than day-ahead trading alone",
 }
 SCORES = ("recal_validation_daily", "a3_weather_validation_daily", "a4_validation_daily")
 DAY = [  # (Berlin time on the day before delivery, what happens)
@@ -62,10 +77,65 @@ def losses(folder) -> pd.DataFrame:
     return df
 
 
+@dataclass
+class Numbers:
+    """What the page shows, from either source."""
+    first: date
+    last: date
+    days: int
+    pooled: pd.DataFrame  # model -> crps, PI80, PI90 (shares)
+    zone: pd.DataFrame  # zone x model: CRPS
+    band: pd.DataFrame  # zone x model: share inside the 90% band
+    battery: pd.DataFrame  # arm -> eur_per_mw_day, pct_of_pf
+    diff: pd.DataFrame  # (a, b) -> diff_eur_mw_day, ci_lo, ci_hi
+    verdicts: list[list[str]] = field(default_factory=list)  # final test only: claim, result, verdict
+
+
+def validation_numbers(folder: Path) -> Numbers:
+    d = losses(folder)
+    k = d.groupby("model").agg(crps=("loss", "mean"), n=("n", "sum"), PI80=("hits_PI80", "sum"), PI90=("hits_PI90", "sum"))
+    hits = d.groupby(["zone", "model"])[["hits_PI90", "n"]].sum()
+    return Numbers(*scoring.VALIDATION, d["delivery_date"].nunique(), k.assign(PI80=k["PI80"] / k["n"], PI90=k["PI90"] / k["n"]),
+                   d.pivot_table(index="zone", columns="model", values="loss", aggfunc="mean"),
+                   (hits["hits_PI90"] / hits["n"]).unstack(),
+                   pd.read_parquet(folder / "stochastic_summary.parquet").set_index("arm"),
+                   pd.read_parquet(folder / "stochastic_differences.parquet").set_index(["a", "b"]))
+
+
+def final_numbers(path: Path) -> Numbers:
+    """From the one table the final test wrote (final_test.py: table, zone, model, vs, item, metric, value)."""
+    t = pd.read_parquet(path)
+    wide = {name: g.pivot(index=["zone", "model", "vs", "item"], columns="metric", values="value").reset_index()
+            for name, g in t.groupby("table")}
+    scores = wide["scores"].rename(columns={"cov_PI80": "PI80", "cov_PI90": "PI90"})
+    pooled, zones = scores[scores["zone"] == "POOLED"].set_index("model"), scores[scores["zone"] != "POOLED"]
+    diff = pd.concat([wide[k] for k in ("H5", "H6", "battery_differences")]).rename(columns={"model": "a", "vs": "b"})
+    verdicts = []
+    for h, claim in CLAIMS.items():
+        x = wide[h]
+        if h in ("H1", "H2", "H3"):
+            p, z = x[x["zone"] == "POOLED"].iloc[0], x[x["zone"] != "POOLED"]
+            result = f"{100 * p['skill']:.1f}% lower error, clear in {z['reject'].sum():.0f} of {len(z)} zones"
+            yes = p["reject"] == 1 if h == "H1" else z["reject"].all()
+            verdict = "Yes" if yes else f"In {z['reject'].sum():.0f} of {len(z)} zones" if h != "H1" and z["reject"].any() else "Not shown"
+        elif h == "H4":
+            a = x[x["zone"] == "ALL"].iloc[0]
+            result, verdict = f"{a['within']:.0f} of {len(x) - 1} zones", "Yes" if a["reject"] == 1 else "No"
+        else:
+            r = x.iloc[0]
+            result = (f"{r['diff_eur_mw_day']:+.1f} EUR per MW and day (95% interval {r['ci_lo']:+.1f} to {r['ci_hi']:+.1f})")
+            verdict = "Yes" if r["reject"] == 1 else "Not shown"
+        verdicts.append([claim, result, verdict])
+    return Numbers(*scoring.TEST, int(pooled["days"].max()), pooled, zones.pivot(index="zone", columns="model", values="crps"),
+                   zones.pivot(index="zone", columns="model", values="PI90"), wide["battery"].set_index("model"),
+                   diff.set_index(["a", "b"]), verdicts)
+
+
 def live_record(folder) -> pd.DataFrame:
     """One row per stamped live forecast: day, log, first token, margin, on time, mean CRPS per model."""
     logs = []
-    for name, label in (("decision_log.csv", "Main"), ("decision_log_wx.csv", "Weather")):
+    for name, label in (("decision_log.csv", "Afternoon before"), ("decision_log_wx.csv", "Boosted trees"),
+                        ("decision_log_c3.csv", "Chronos-3")):
         if (folder / name).exists():
             logs.append(pd.read_csv(folder / name).assign(kind=label))
     if not logs:
@@ -133,36 +203,30 @@ def details(head: list[str], rows: list[list[str]]) -> str:
 
 # ---------------------------------------------------------------- page
 
-def build(scores, live) -> str:
-    """The page as one HTML string. scores, live: folders with the score tables and the live logs."""
-    d = losses(scores)
-    pooled = d.groupby("model").agg(crps=("loss", "mean"), n=("n", "sum"), h80=("hits_PI80", "sum"), h90=("hits_PI90", "sum"))
-    crps = pooled["crps"]
+def build(scores: Path, live: Path, test: Path | None = None) -> str:
+    """The page as one HTML string. scores, live: folders with the score tables and the live logs; test: the final test's
+    results, used in place of the validation tables once they exist."""
+    final = test is not None and test.exists()
+    n = final_numbers(test) if final else validation_numbers(scores)
+    pooled, crps = n.pooled, n.pooled["crps"]
     shown = [m for m in MODELS if m in crps.index]
     shown.sort(key=lambda m: -crps[m])
     best = min((m for m in shown), key=lambda m: crps[m])
-    first, last = scoring.VALIDATION
-    days = d["delivery_date"].nunique()
+    first, last, days, cov = n.first, n.last, n.days, n.band
+    without, with_wx = "A4_NOCOV", "A4_WX"  # the zone chart's pair
+    zone = n.zone.assign(gain=1 - n.zone[with_wx] / n.zone[without]).sort_values("gain", ascending=False)
 
-    zone = d.pivot_table(index="zone", columns="model", values="loss", aggfunc="mean")
-    without, with_wx = ("A4_NOCOV", "A4_WX") if "A4_WX" in zone else ("A1", "A1_WX")  # the zone chart's pair
-    zone = zone.assign(gain=1 - zone[with_wx] / zone[without]).sort_values("gain", ascending=False)
-    cov = d.groupby(["zone", "model"])[["hits_PI90", "n"]].sum()
-    cov = (cov["hits_PI90"] / cov["n"]).unstack()
-
-    bat = pd.read_parquet(scores / "stochastic_summary.parquet").set_index("arm")
-    diff = pd.read_parquet(scores / "stochastic_differences.parquet").set_index(["a", "b"])
+    bat = n.battery
     pf = bat.loc["PF", "eur_per_mw_day"]
-    arms = [a for a in STRATEGIES if a in bat.index and (a == "FCR-MAX" or a.split("-")[-1] in crps.index)]
-    lead = arms[0]
-    wx = diff.loc[("PTO-A2_WX", "PTO-A1")]
-    sp = diff.loc[("SP-COP-A2_WX", "PTO-A2_WX")]
+    lead = next(iter(STRATEGIES))
+    arms = sorted((a for a in STRATEGIES if a in bat.index), key=lambda a: -bat.loc[a, "eur_per_mw_day"])
+    fc, sp = n.diff.loc[BETTER_FORECAST], n.diff.loc[SCENARIOS]
 
     rec = live_record(live)
-    main_days = rec[rec["kind"] == "Main"] if len(rec) else rec
+    main_days = rec[rec["kind"] == "Afternoon before"] if len(rec) else rec
     tiles = [
         (f"{100 * (1 - crps[best] / crps[NAIVE]):.0f}%", "lower error than the naive forecast", MODELS[best][0]),
-        (f"{100 * pooled.loc[best, 'h90'] / pooled.loc[best, 'n']:.1f}%", "of real prices inside its 90% band", "Target: 90%"),
+        (f"{100 * pooled.loc[best, 'PI90']:.1f}%", "of real prices inside its 90% band", "Target: 90%"),
         (f"{bat.loc[lead, 'pct_of_pf']:.0f}%", "of the best possible battery profit", "Simulated, every bid accepted"),
         (f"{len(main_days)}", "live forecasts stamped on time", f"Since {main_days['delivery_date'].min()}" if len(main_days)
          else "Not started"),
@@ -200,25 +264,28 @@ def build(scores, live) -> str:
     gains = int((zone["gain"] > 0).sum())
     z0, z1 = zone.index[0], zone.index[-1]
     sp_ci = f"{sp['ci_lo']:+.1f} to {sp['ci_hi']:+.1f}"
-    sp_verdict = ("adds nothing measurable here" if sp["ci_lo"] <= 0 <= sp["ci_hi"] else
-                  "pays off" if sp["diff_eur_mw_day"] > 0 else "costs money")
+    def pays(x) -> str:
+        return ("adds nothing measurable here" if x["ci_lo"] <= 0 <= x["ci_hi"] else
+                "pays off" if x["diff_eur_mw_day"] > 0 else "costs money")
     second = shown[-2]
-    newest = ""
-    if ("PTO-A2_WX", "PTO-A4_WX") in diff.index:
-        x = diff.loc[("PTO-A2_WX", "PTO-A4_WX")]
-        tie = x["ci_lo"] <= 0 <= x["ci_hi"]
-        newest = (f"<p>The most accurate forecast does not earn {'more' if tie or x['diff_eur_mw_day'] > 0 else 'less'}: with "
-                  f"Chronos-3 the battery makes {bat.loc['PTO-A4_WX', 'eur_per_mw_day']:.0f} EUR, against "
-                  f"{bat.loc['PTO-A2_WX', 'eur_per_mw_day']:.0f} with the boosted trees. At 07:30, when reserve is offered, the "
-                  f"trees already use a weather forecast and Chronos-3 does not yet.</p>") if tie or x["diff_eur_mw_day"] > 0 else ""
+    state = (f"Final test, {first:%d %b %Y} to {last:%d %b %Y} ({days} days that every zone has). The plan was fixed and "
+             "timestamped first, and the test was run once." if final else
+             f"Validation results only, {first:%d %b %Y} to {last:%d %b %Y} ({days} days). The final test on "
+             f"{scoring.TEST[0]:%B} to {scoring.TEST[1]:%B %Y} has not been run.")
+    verdict_html = ("<section><h2>What we claimed before the test, and what came out</h2>"
+                    "<p>The plan named six claims. Each got one check, fixed in advance.</p>"
+                    + table(["Claim", "Result", "Holds?"], n.verdicts).replace("<table>", '<table class="wrap">')
+                    + "</section>") if final else ""
+    v0, v1 = scoring.VALIDATION
     body = f"""
-<p class="draft"><b>Private draft.</b> Validation results only, {first:%d %b %Y} to {last:%d %b %Y} ({days} days). The final
-test on {scoring.TEST[0]:%B} to {scoring.TEST[1]:%B %Y} has not been run.</p>
+<p class="draft"><b>Private draft.</b> {state}</p>
 <header><h1>Forecasting tomorrow's power prices, and proving it was done the day before</h1>
 <p class="lede">Every day this project forecasts the 96 quarter-hour electricity prices of the next day in ten European
 price zones, has the forecast timestamped by independent servers before the auction closes, and then scores it. A simulated
 10&nbsp;MW battery in Germany trades on the result.</p></header>
 <section class="tiles">{tile_html}</section>
+
+{verdict_html}
 
 <section><h2>{escape(MODELS[best][0])} is the most accurate</h2>
 <p>Average forecast error over ten zones and {days} days, in EUR/MWh. It scores the whole range of predicted prices, not
@@ -227,7 +294,7 @@ shown here.</p>
 {legend("Prices only", "With ECMWF weather forecast")}{model_bars}
 {details(["Model", "Error, EUR/MWh", "Below naive", "In 80% band", "In 90% band"],
          [[MODELS[m][0], f"{crps[m]:.2f}", f"{100 * (1 - crps[m] / crps[NAIVE]):.1f}%",
-           f"{100 * pooled.loc[m, 'h80'] / pooled.loc[m, 'n']:.1f}%", f"{100 * pooled.loc[m, 'h90'] / pooled.loc[m, 'n']:.1f}%"]
+           f"{100 * pooled.loc[m, 'PI80']:.1f}%", f"{100 * pooled.loc[m, 'PI90']:.1f}%"]
           for m in shown])}</section>
 
 <section><h2>How much weather helps depends on the zone</h2>
@@ -245,11 +312,11 @@ widened by the model's own recent errors, using only prices that were already pu
 {details(["Zone", "Before", "After"], [[z, f"{100 * cov.loc[z, 'A2_WX']:.1f}%", f"{100 * cov.loc[z, 'A2_WX_CAL']:.1f}%"]
                                        for z in order])}</section>
 
-<section><h2>For the battery, a weather forecast pays and the cleverer optimiser does not</h2>
+<section><h2>For the battery, the better forecast {pays(fc)}, and the cleverer optimiser {pays(sp)}</h2>
 <p>Simulated profit of a 10&nbsp;MW / 20&nbsp;MWh battery in Germany, in EUR per MW and day. It sells grid-balancing reserve
-(FCR) and trades in the day-ahead auction. The boosted trees with weather add {wx['diff_eur_mw_day']:.0f} EUR per MW and day over the
-regression without weather (95% interval {wx['ci_lo']:.0f} to {wx['ci_hi']:.0f}). Planning on 50 price scenarios instead of one
-forecast {sp_verdict} ({sp['diff_eur_mw_day']:+.1f} EUR, interval {sp_ci}).</p>{newest}
+(FCR) and trades in the day-ahead auction. Chronos-3 with weather makes {fc['diff_eur_mw_day']:+.1f} EUR per MW and day compared with the
+regression with the same weather (95% interval {fc['ci_lo']:+.1f} to {fc['ci_hi']:+.1f}). Planning on 50 price scenarios instead of one
+forecast makes {sp['diff_eur_mw_day']:+.1f} EUR (interval {sp_ci}).</p>
 {legend("No weather forecast", "With weather forecast")}{bat_chart}
 {details(["Strategy", "EUR per MW and day", "Share of maximum"],
          [["Perfect foresight", f"{pf:.1f}", "100%"], *[[STRATEGIES[a][0], f"{bat.loc[a, 'eur_per_mw_day']:.1f}",
@@ -268,11 +335,11 @@ prices, and delivering reserve costs no energy. Battery wear is charged at 10 EU
 <section><h2>What keeps the results honest</h2><ul>
 <li>Every input carries the time it was first available. A test fails the build if a model sees anything later than its
 decision time.</li>
-<li>All choices were made on {first:%B %Y} to {last:%B %Y}. The months after that are locked in code until the test plan is
-published and timestamped, and the test runs once.</li>
+<li>All choices were made on {v0:%B %Y} to {v1:%B %Y}. The months after that {"were" if final else "are"} locked in code until the
+test plan {"was" if final else "is"} timestamped, and the test {"ran" if final else "runs"} once.</li>
 <li>The {scoring.TEST[0]:%B} to {scoring.TEST[1]:%B} {scoring.TEST[1]:%Y} test covers days that have already happened. Only the
 live record is a true forecast of the future.</li>
-<li>Results without an effect are reported too, such as the scenario planner above.</li></ul></section>
+<li>Results without an effect are reported too.</li></ul></section>
 
 <footer><p>Weather: &copy; {date.today().year} ECMWF, based on data and products of ECMWF (CC BY 4.0), averaged per price zone.
 Prices and reserve results from ENTSO-E and regelleistung.net are used for scoring only and are not shown.
@@ -325,7 +392,7 @@ box-shadow:0 0 0 2px var(--bg)}
 details{font-size:14px;margin-top:4px}summary{cursor:pointer;color:var(--soft)}summary:hover{color:var(--ink)}
 .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums;margin-top:8px}
 th{text-align:left;font-weight:600;color:var(--soft)}th,td{padding:7px 14px 7px 0;border-bottom:1px solid var(--line);
-white-space:nowrap}
+white-space:nowrap}.wrap td{white-space:normal;vertical-align:top}
 .day{list-style:none;margin:16px 0 0;padding:0}.day li{display:grid;grid-template-columns:64px 1fr;gap:14px;padding-bottom:14px}
 .day time{font-variant-numeric:tabular-nums;font-weight:650}.day p{margin:0;color:var(--soft);font-size:15px}
 section ul{padding-left:20px;margin:0;max-width:68ch}section ul li{margin-bottom:8px}
@@ -350,7 +417,7 @@ el.addEventListener('blur',()=>tip.hidden=true)});
 
 def main() -> None:
     log = setup_logging("website")
-    page = build(DATA / "scores", DATA / "live")
+    page = build(DATA / "scores", DATA / "live", TEST_RESULTS)
     write_bytes_atomic(OUT, page.encode("utf-8"))
     log.info("REPORT website: %s written, %d kB", OUT.relative_to(DATA.parent).as_posix(), len(page) // 1024)
 
