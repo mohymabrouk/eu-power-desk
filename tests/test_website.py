@@ -2,6 +2,7 @@
 
 import re
 from datetime import date, timedelta
+from xml.etree import ElementTree
 
 import pandas as pd
 import pytest
@@ -108,3 +109,14 @@ def test_days_outside_validation_are_refused(tmp_path):
     tables(tmp_path, first=date(2026, 3, 1))
     with pytest.raises(RuntimeError, match="validation"):
         website.build(tmp_path, tmp_path)
+
+
+def test_readme_charts_come_from_the_tables(tmp_path):
+    tables(tmp_path)
+    charts = website.readme_charts(website.validation_numbers(tmp_path))
+    assert set(charts) == {"accuracy.svg", "weather_by_zone.svg", "battery.svg"}
+    for name, text in charts.items():
+        ElementTree.fromstring(text)  # well-formed
+        assert f"assets/{name}" in (website.ROOT / "README.md").read_text(encoding="utf-8")
+    assert ">20.0<" in charts["accuracy.svg"] and ">10.0<" in charts["accuracy.svg"]  # naive and best model
+    assert "Chronos-2 with weather" not in charts["accuracy.svg"]  # not in the tables

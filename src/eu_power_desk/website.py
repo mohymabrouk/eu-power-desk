@@ -1,11 +1,12 @@
-"""One self-contained results page (HTML, no external files) built from the score tables: data/site/index.html.
+"""One self-contained results page (HTML, no external files) built from the score tables: data/site/index.html, and the
+README's three charts (assets/*.svg) from the same numbers.
 
 Publishable numbers only: CRPS, coverage and P&L averaged over days, and the live record (stamp times, mean CRPS per day
 over the zones). No ENTSO-E price, no FCR result, no forecast value is read: the inputs are score tables and decision logs.
 Every number on the page comes from those tables, so a rerun after a new result updates the page.
 
-Validation results until results/test_v1.parquet exists, the final test's from then on. The banner says which, and the
-output stays under data/ (never committed).
+Validation results until results/test_v1.parquet exists, the final test's from then on. The page's banner says which. The
+page stays under data/ (never committed); the charts are committed.
 
 Run: uv run python -m eu_power_desk.website
 """
@@ -23,6 +24,7 @@ from . import scoring
 from .common import BERLIN, DATA, ROOT, setup_logging, write_bytes_atomic
 
 OUT = DATA / "site" / "index.html"
+CHARTS = ROOT / "assets"
 TEST_RESULTS = ROOT / "results" / "test_v1.parquet"
 NAIVE = "A0_EPF"
 # model -> (name on the page, uses weather); only the models found in the score tables are shown
@@ -203,6 +205,82 @@ def table(head: list[str], rows: list[list[str]]) -> str:
 
 def details(head: list[str], rows: list[list[str]]) -> str:
     return f"<details><summary>Show the numbers</summary>{table(head, rows)}</details>"
+
+
+# ---------------------------------------------------------------- README charts (SVG: GitHub shows no HTML charts)
+
+SVG_STYLE = """text{font:14px system-ui,"Segoe UI",Helvetica,Arial,sans-serif;fill:#191919}.soft{fill:#5f5f5f;font-size:13px}
+.num{font-weight:600}.num.in{fill:#fff}.bg{fill:#fff}.off{fill:#8c8c8c}.on{fill:#257de0}.grid{stroke:#e4e4e4}.ref{stroke:#5f5f5f;stroke-dasharray:4 3}
+.link{stroke:#8c8c8c;stroke-width:2}.dot{stroke:#fff;stroke-width:2}
+@media (prefers-color-scheme:dark){text{fill:#efefef}.soft{fill:#a6a6a6}.bg{fill:#191919}.off{fill:#7b7b7b}.on{fill:#338ced}
+.grid{stroke:#343434}.ref{stroke:#a6a6a6}.link{stroke:#7b7b7b}.dot{stroke:#191919}}"""
+WIDTH, LEFT, RIGHT = 820, 310, 760  # px: image, start and end of the plot
+
+
+def svg(body: list[str], height: float, title: str, keys: tuple[str, str]) -> str:
+    """The frame of every chart: background, title for screen readers, and the grey and blue keys on top."""
+    second = 46 + 7.2 * len(keys[0]) + 20
+    top = (f'<rect class="off" x="16" y="14" width="14" height="10" rx="2"/><text class="soft" x="36" y="24">{escape(keys[0])}</text>'
+           f'<rect class="on" x="{second:.0f}" y="14" width="14" height="10" rx="2"/>'
+           f'<text class="soft" x="{second + 20:.0f}" y="24">{escape(keys[1])}</text>')
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height:.0f}" width="{WIDTH}" height="{height:.0f}" '
+            f'role="img"><title>{escape(title)}</title><style>{SVG_STYLE}</style>'
+            f'<rect class="bg" width="{WIDTH}" height="{height:.0f}" rx="6"/>{top}{"".join(body)}</svg>\n')
+
+
+def svg_bars(rows: list[tuple[str, float, bool]], top: float, fmt: str, title: str, keys: tuple[str, str],
+             ref: tuple[str, float] | None = None) -> str:
+    """Horizontal bars from zero: (label, value, blue)."""
+    y0, out = 42 + (22 if ref else 0), []
+    num = ('class="num in" text-anchor="end"', -8) if ref else ('class="num"', 8)  # inside the bar, clear of the dashed line
+    for i, (label, v, on) in enumerate(rows):
+        y, w = y0 + 32 * i, (RIGHT - LEFT) * v / top
+        out.append(f'<text x="16" y="{y + 19}">{escape(label)}</text><path class="{"on" if on else "off"}" d="M{LEFT} {y + 5}h{w - 4:.1f}'
+                   f'a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-{w - 4:.1f}z"/><text {num[0]} x="{LEFT + w + num[1]:.1f}" y="{y + 19}">{format(v, fmt)}</text>')
+    height = y0 + 32 * len(rows) + 14
+    if ref:
+        x = LEFT + (RIGHT - LEFT) * ref[1] / top
+        out.append(f'<line class="ref" x1="{x:.1f}" x2="{x:.1f}" y1="{y0 - 4}" y2="{height - 12}"/>'
+                   f'<text class="soft" x="{x:.1f}" y="{y0 - 10}" text-anchor="end">{escape(ref[0])}</text>')
+    return svg(out, height, title, keys)
+
+
+def svg_dumbbells(rows: list[tuple[str, float, float]], lo: float, hi: float, ticks: list[float], title: str,
+                  keys: tuple[str, str]) -> str:
+    """One line per row from a grey dot to a blue dot, with the change in % at the right."""
+    left, y0 = 90, 42
+
+    def x(v):
+        return left + (RIGHT - 30 - left) * (v - lo) / (hi - lo)
+    end = y0 + 28 * len(rows)
+    out = [f'<line class="grid" x1="{x(t):.1f}" x2="{x(t):.1f}" y1="{y0}" y2="{end}"/>'
+           f'<text class="soft" x="{x(t):.1f}" y="{end + 18}" text-anchor="middle">{t:.0f}</text>' for t in ticks]
+    for i, (label, a, b) in enumerate(rows):
+        y = y0 + 28 * i + 14
+        out.append(f'<text x="16" y="{y + 5}">{escape(label)}</text><line class="link" x1="{x(a):.1f}" x2="{x(b):.1f}" y1="{y}" y2="{y}"/>'
+                   f'<circle class="off dot" cx="{x(a):.1f}" cy="{y}" r="7"/><circle class="on dot" cx="{x(b):.1f}" cy="{y}" r="7"/>'
+                   f'<text class="num" x="{WIDTH - 16}" y="{y + 5}" text-anchor="end">{f'{100 * (b / a - 1):+.0f}'.replace('-', chr(8722))}%</text>')
+    return svg(out, end + 32, title, keys)
+
+
+def readme_charts(n: Numbers) -> dict[str, str]:
+    """File name -> SVG. Battery profit is shown as a share of perfect foresight."""
+    crps, pct = n.pooled["crps"], n.battery["pct_of_pf"]
+    shown = sorted((m for m in MODELS if m in crps.index), key=lambda m: -crps[m])
+    arms = sorted((a for a in STRATEGIES if a in pct.index), key=lambda a: -pct[a])
+    z = n.zone.assign(gain=n.zone["A4_WX"] / n.zone["A4_NOCOV"]).sort_values("gain")
+    hi = 5 * -(-z[["A4_NOCOV", "A4_WX"]].max().max() // 5)
+    weather = ("Prices only", "With ECMWF weather forecast")
+    return {
+        "accuracy.svg": svg_bars([(MODELS[m][0], crps[m], MODELS[m][1]) for m in shown], 1.08 * crps[shown].max(), ".1f",
+                                 "Average forecast error per model, EUR/MWh", weather),
+        "weather_by_zone.svg": svg_dumbbells([(k, r["A4_NOCOV"], r["A4_WX"]) for k, r in z.iterrows()], 5, hi,
+                                             list(range(5, int(hi) + 1, 5)), "Chronos-3 error per zone, without and with weather",
+                                             ("Without weather", "With weather")),
+        "battery.svg": svg_bars([(STRATEGIES[a][0], pct[a], STRATEGIES[a][1]) for a in arms], 108, ".1f",
+                                "Battery profit per strategy, in % of perfect foresight", weather,
+                                ref=("Perfect foresight = 100", 100)),
+    }
 
 
 # ---------------------------------------------------------------- page
@@ -424,7 +502,10 @@ def main() -> None:
     log = setup_logging("website")
     page = build(DATA / "scores", DATA / "live", TEST_RESULTS)
     write_bytes_atomic(OUT, page.encode("utf-8"))
-    log.info("REPORT website: %s written, %d kB", OUT.relative_to(DATA.parent).as_posix(), len(page) // 1024)
+    numbers = final_numbers(TEST_RESULTS) if TEST_RESULTS.exists() else validation_numbers(DATA / "scores")
+    for name, chart in readme_charts(numbers).items():
+        write_bytes_atomic(CHARTS / name, chart.encode("utf-8"))
+    log.info("REPORT website: %s (%d kB) and the README charts written", OUT.relative_to(DATA.parent).as_posix(), len(page) // 1024)
 
 
 if __name__ == "__main__":

@@ -1,103 +1,121 @@
-# eu-power-desk
+# EU power desk
 
-Research project: point-in-time EU power data, day-ahead price forecasts and battery bidding (FCR and day-ahead) for 10 bidding zones.
+Probabilistic forecasts of tomorrow's electricity prices in ten European price zones, and a simulated battery that trades on them.
+Every forecast uses only data that was public at the time, and every live forecast is timestamped before the auction closes.
 
-## Setup
+> **Status, December 2026:** the results below come from the validation period, 1 October 2025 to 28 February 2026 (151 days),
+> which was also used to choose the model. The final test on March to November 2026 is locked in code and has not been run. It runs
+> once, after the [test plan](prereg/v1.yaml) is timestamped, and its result will be published here whatever it is.
 
-```powershell
-uv sync                                   # create .venv from uv.lock
-copy .env.example .env                    # then fill in the keys
-uv run python -m eu_power_desk.<module>   # fcr, entsoe, energy_charts, crosscheck, ecmwf, calendars, zones, weather, features, a0, a1, a2, a3, a4, recal, battery, stochastic, final_test, website
-uv run pytest                             # logic tests; data contracts run only where data/ exists
-```
+## Results
 
-Model arms (validation window only until the pre-registration is stamped): `a0` seasonal naives, `a1` LEAR-QRA,
-`a2` LightGBM quantiles, `a3` Chronos-2 zero-shot on CPU (downloads the pinned `amazon/chronos-2` weights, ~0.5 GB,
-once), `a4` Chronos-3 small on exactly the same inputs (~0.3 GB). torch comes from PyTorch's CPU-only index. `--weather`
-adds ECMWF zone weather to `a1`, `a2` and `a3` (`a4` always runs with and without it); `recal` corrects bands that are too narrow or too wide from each model's own past errors.
-
-`battery` runs a 10 MW / 20 MWh DE-LU battery over the validation days: FCR offer first, then the day-ahead schedule
-(MILP, HiGHS through scipy), on each model's median and with perfect foresight as the upper bound. `settle` checks
-and settles every schedule independently of the optimiser.
-
-`stochastic` bids the same battery from price scenarios instead of a single forecast: a Gaussian copula on each model's
-past errors gives 50 weighted day-ahead paths, a first program sets the FCR offer at 07:30 and a second one the
-day-ahead bid curves at 11:30. It runs next to the deterministic arms on the same forecasts, with two variants:
-independent quarter-hours, and no FCR. Orders the battery cannot deliver at the realised prices are curtailed at an
-imbalance cost. Finished days are kept, so a rerun only solves what is missing.
-
-`final_test` is the one run on the locked test window. It refuses to start until the pre-registration is stamped, the code
-matches its hashes. `--rehearse` runs the same code on validation days.
-
-`website` builds a self-contained results page (`data/site/index.html`) from the aggregated score tables; it holds no prices
-or FCR results.
-
-Stamping and live jobs (needs `openssl`; Git for Windows ships one):
-
-```powershell
-uv run python -m eu_power_desk.stamp FILE             # RFC 3161 tokens (freeTSA, DigiCert, Sectigo) + OpenTimestamps
-uv run python -m eu_power_desk.stamp --verify FILE    # check the tokens and the Bitcoin proof
-uv run python -m eu_power_desk.daily JOB              # prices | load | fcr | forecast | bid-fcr | ... (times in daily.py)
-```
-
-Live jobs on the server (Linux, one machine only: the decision log is append-only). The systemd timers in
-`deploy/systemd/` run them at Berlin times (DST handled) and serialise them with a lock file:
-
-```bash
-sudo cp deploy/systemd/eu* /etc/systemd/system/ && sudo systemctl daemon-reload
-sudo systemctl enable --now eu-fcr.timer eu-load.timer eu-forecast.timer eu-prices.timer eu-score.timer \
-    eu-heartbeat-check.timer
-systemctl list-timers 'eu-*'                            # next runs
-journalctl -u 'eu-daily@*' --since today                # what ran
-```
-
-Weather forecast: a second forecast for tomorrow (A2_WX: LightGBM quantiles with ECMWF zone weather, raw and
-recalibrated) is issued in the morning, once the 00z ECMWF run is complete and before 11:30 Berlin. It has its own lock
-and decision log (`decision_log_wx.csv`); if the run is late there is none, and the afternoon forecast stands. The headline
-model (A4_WX: Chronos-3 with the same weather) follows three minutes later, with its own stamp and log
-(`decision_log_c3.csv`).
-
-```bash
-sudo systemctl start eu-wx@seed-wx.service              # once: past forecasts the recalibration learns from
-sudo systemctl start eu-wx@fit-wx.service               # first model; later ones are fitted on the first of each month
-sudo systemctl enable --now eu-fit-wx.timer eu-forecast-wx.timer eu-forecast-c3.timer
-journalctl -u 'eu-wx@*' --since today
-```
-
-Battery bids: every day the DE-LU battery is bid for tomorrow with both strategies (schedule on the median, and price
-scenarios), FCR by 07:30 and day-ahead by 11:30 Berlin. Simulated: nothing is sent to an exchange. Each bid is a JSON file
-in `data/live/bids/`, stamped before its decision time or counted as missed (`decision_log_bids.csv`). The day-ahead bid
-waits for the weather forecast until 10:50 and then falls back, step by step, to simpler forecasts and finally to no
-trade. The score job settles the bids on realised prices (`battery_pnl.csv`).
-
-```bash
-sudo systemctl start eu-bid@seed-bids.service           # once, after seed-wx: past forecasts behind the price scenarios
-sudo systemctl enable --now eu-bid-fcr.timer eu-bid-da.timer
-journalctl -u 'eu-bid@*' --since today
-```
-
-Failures Python cannot report reach Telegram through `deploy/alert.sh`: a job unit that fails for any reason
-(the job never started, the lock timed out) starts `eu-alert@.service`, and a check at 16:00 alerts if the day's
-heartbeat did not go out. A dead server sends nothing; that needs an outside check.
-
-`prereg/v1.yaml` is the pre-registration draft, filled from validation results. It stays a draft until the validation work is done; the test
-window opens only after its OpenTimestamps proof is in a Bitcoin block.
-
-## Layout
-
-| Path | Contents |
+| Question | Result on validation |
 |---|---|
-| `docs/` | Requirements and design notes (local only, git-ignored) |
-| `src/eu_power_desk/` | Code |
-| `prereg/` | Pre-registration (hypotheses, tests, kill criteria), stamped before the test run |
-| `deploy/systemd/` | Timers for the live jobs on the server, failure alert, heartbeat check |
-| `deploy/alert.sh` | Telegram alert from outside Python (unit failures, missing heartbeat) |
-| `tests/` | Logic tests (run on every push) and data contracts (local only) |
-| `data/` | Downloaded and derived data (git-ignored) |
+| How good is the best model? | 48% lower error than the standard naive forecast |
+| Does it beat a strong classic model? | 18% lower error than a regression (LEAR-QRA) that sees the same weather. Better in all 10 zones, by 13% to 24% |
+| Can its uncertainty be trusted? | 89.3% of real prices fall inside its 90% band, 78.9% inside its 80% band |
+| Is it worth money to a battery? | 94.3% of the best possible profit, against 90.6% with the regression (simulated, German zone) |
+
+Error means CRPS, which scores the whole predicted price range and not only its middle. Lower is better.
+
+### Chronos-3 with weather is the most accurate
+
+Average error over ten zones, in EUR/MWh:
+
+![Average error per model in EUR/MWh: naive 19.5, boosted trees 14.8, regression 13.7, Chronos-2 13.0, regression with weather 12.4, boosted trees with weather 12.2, Chronos-3 11.9, Chronos-2 with weather 11.9, Chronos-3 with weather 10.2](assets/accuracy.svg)
+
+Chronos-2 and Chronos-3 are Amazon's pre-trained time-series models, used as published, with no further training. The regression and
+the boosted trees were trained in this project.
+
+### How much weather helps depends on the zone
+
+Chronos-3 error in EUR/MWh, without and with the ECMWF weather forecast:
+
+![Chronos-3 error per zone without and with weather. The error falls by 28% in DE-LU and NL, 20% in FR, 18% in PL, 17% in SE3, 16% in SE4, 7% in NO2, 6% in AT, 4% in CZ and 2% in HU](assets/weather_by_zone.svg)
+
+### A better forecast earns the battery more
+
+Profit of a 10 MW / 20 MWh battery in Germany, in % of what perfect foresight would earn. It sells balancing reserve (FCR) and trades
+in the day-ahead auction:
+
+![Battery profit in % of perfect foresight: 94.3 with Chronos-3 and weather, 93.9 with 50 price scenarios, 93.1 with boosted trees and weather, 90.6 with the regression and weather, 89.3 without weather, 80.1 for reserve only](assets/battery.svg)
+
+The gain over the regression is 9.1 EUR per MW and day (95% interval 5.6 to 13.8).
+
+### What did not work
+
+- **Planning on 50 price scenarios** instead of one forecast costs the battery a little: -1.2 EUR per MW and day (95% interval -2.1 to -0.1).
+- **The boosted trees were too sure of themselves.** Only 77% of prices fell inside their 90% band. A correction learned from their own
+  past errors brings it to 90%.
+- **Weather barely helps in Hungary and Czechia** (2% and 4%).
+
+## Why the results can be checked
+
+- **No look-ahead.** Every input row stores the earliest time it was public. Tests fail if a model sees anything later than its decision time.
+- **One test, fixed in advance.** Hypotheses, statistical tests, code hashes and stop rules are written down in
+  [`prereg/v1.yaml`](prereg/v1.yaml). The code refuses to open the test period until that file is anchored in the Bitcoin blockchain.
+- **Live since 16 December 2026.** A server issues forecasts every day and has them timestamped by independent authorities (RFC 3161)
+  and OpenTimestamps before the 11:30 deadline. The daily files are not published yet.
+- **Two separate battery programs.** One plans the trades. The other never imports the planner: it checks the battery's limits
+  and recomputes the profit.
+
+## Limits
+
+- The test period has already happened, so only the live forecasts are truly about the future.
+- Chronos-3 was published on 30 November 2026, after the test period. Its model card says the training data ends in January 2025.
+  This project relies on that statement.
+- The battery is optimistic: every bid is accepted, the battery does not move prices, and delivering reserve costs no energy.
+- Intraday trading and the aFRR reserve market are not included, and there is no comparison with commercial forecasts.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[Prices, reserve results,<br>ECMWF weather] --> B[Table with the time each<br>value became public]
+    B --> C[Forecast models<br>21 quantiles, 96 quarter-hours]
+    C --> D[Timestamp before<br>the auction]
+    C --> E[Battery bids<br>FCR 07:30, day-ahead 11:30]
+    D --> F[Scores]
+    E --> F
+```
+
+| Step | Code in `src/eu_power_desk/` |
+|---|---|
+| Download | `entsoe`, `fcr`, `ecmwf`, `energy_charts` (cross-check) |
+| Features | `features`, `weather`, `zones`, `calendars` |
+| Models | `a0` naive, `a1` regression (LEAR-QRA), `a2` boosted trees (LightGBM), `a3` Chronos-2, `a4` Chronos-3, `recal` band correction |
+| Scoring | `scoring`: CRPS, coverage, Diebold-Mariano tests, model confidence set |
+| Battery | `battery` and `stochastic` plan, `settle` checks and settles |
+| Final test | `final_test`: one command, one run |
+| Live | `daily`, `live_weather`, `live_battery`, `stamp` |
+| Results | `website`: results page and the charts above |
+
+Zones: DE-LU, FR, NL, AT, PL, CZ, HU, SE3, SE4, NO2.
+
+## Run it
+
+Needs Python 3.12 and [uv](https://docs.astral.sh/uv/). Everything runs on a CPU.
+
+```bash
+uv sync
+uv run pytest                             # works without any data
+cp .env.example .env                      # then add a free ENTSO-E API key
+uv run python -m eu_power_desk.entsoe     # any module above runs like this
+```
+
+Market data is not included, so the results cannot be rebuilt from the repo alone. Each download module fetches its own source and can
+be stopped and restarted. Setting up the daily server jobs is described in [deploy/README.md](deploy/README.md).
 
 ## Data and licences
 
-- **Weather:** © 2024–2026 ECMWF. Based on data and products of the European Centre for Medium-Range Weather Forecasts (ECMWF), licensed under CC BY 4.0. Changes: cropped to Europe and aggregated per bidding zone.
-- **Bidding-zone shapes:** from entsoe-py (MIT): Natural Earth (public domain) for single-zone countries; NO2 contains data under the Norwegian licence for Open Government data (NLOD) 2.0 made available by NVE; SE3/SE4 drawn by the entsoe-py authors from Svenska kraftnät's zone map.
+- **Weather:** © 2024–2026 ECMWF. Based on data and products of the European Centre for Medium-Range Weather Forecasts (ECMWF),
+  licensed under CC BY 4.0. Changes: cropped to Europe and averaged per price zone.
+- **Price-zone shapes:** from entsoe-py (MIT): Natural Earth (public domain) for single-zone countries; NO2 contains data under the
+  Norwegian licence for Open Government data (NLOD) 2.0 made available by NVE; SE3/SE4 drawn by the entsoe-py authors from Svenska
+  kraftnät's zone map.
 - **Holidays:** the `holidays` Python package (MIT).
-- **ENTSO-E prices and regelleistung.net FCR results** are for private use. They are never committed; only forecasts and aggregated scores are published.
+- **Models:** [Chronos](https://github.com/amazon-science/chronos-forecasting) by Amazon (Apache 2.0).
+- **Prices (ENTSO-E) and reserve results (regelleistung.net)** are used for scoring only and are never committed. The repo holds only
+  code and averaged scores.
+
+Research project, not trading advice.
