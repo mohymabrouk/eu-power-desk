@@ -69,15 +69,11 @@ The gain over the regression is 9.1 EUR per MW and day (95% interval 5.6 to 13.8
 
 ## How it works
 
-```mermaid
-flowchart LR
-    A[Prices, reserve results,<br>ECMWF weather] --> B[Table with the time each<br>value became public]
-    B --> C[Forecast models<br>21 quantiles, 96 quarter-hours]
-    C --> D[Timestamp before<br>the auction]
-    C --> E[Battery bids<br>FCR 07:30, day-ahead 11:30]
-    D --> F[Scores]
-    E --> F
-```
+1. **Collect** prices, reserve results and the ECMWF weather forecast, each with the time it became public.
+2. **Forecast** the 96 quarter-hour prices of tomorrow as a range (21 quantiles), in ten zones.
+3. **Timestamp** the forecast before the auction closes.
+4. **Bid** the simulated battery: reserve (FCR) at 07:30, day-ahead at 11:30.
+5. **Score** forecasts and bids once the real prices are out.
 
 | Step | Code in `src/eu_power_desk/` |
 |---|---|
