@@ -300,19 +300,21 @@ def test_forecast_quantiles_within_sdac_price_limits(name):
 
 def test_forecast_tables_line_up_for_scoring():
     """Every model of every arm forecasts the same (zone, quarter-hour) keys, so scoring on common days loses no day
-    for want of a forecast; no model name appears in two tables."""
+    for want of a forecast; no model name appears in two tables. The 07:30 Chronos-3 table covers the battery's zone
+    only, with the same quarter-hours."""
     found = [n for n in FORECASTS if n.endswith("_validation") and (DATA / "forecasts" / f"{n}.parquet").exists()]
     if len(found) < 2:
         pytest.skip("fewer than two local forecast tables")
     ref, owner = None, {}
-    for name in found:
+    for name in sorted(found, key=lambda n: n == "a4_fcr_validation"):  # last: the reference covers every zone
         fc = pd.read_parquet(DATA / "forecasts" / f"{name}.parquet", columns=["model", "zone", "event_ts"])
         for model, g in fc.groupby("model"):
             assert model not in owner, (model, owner.get(model), name)
             owner[model] = name
             keys = g[["zone", "event_ts"]].sort_values(["zone", "event_ts"], ignore_index=True)
             ref = keys if ref is None else ref
-            assert keys.equals(ref), (name, model)
+            want = ref if name != "a4_fcr_validation" else ref[ref["zone"] == battery.ZONE].reset_index(drop=True)
+            assert set(ref["zone"]) == set(entsoe.ZONES) and keys.equals(want), (name, model)
 
 
 def test_a1_lear_points_contract():
