@@ -47,7 +47,7 @@ def test_numbers_on_the_page_come_from_the_tables(tmp_path):
     assert "89.6%" in text  # 86 of 96 inside the band
     assert "the better forecast pays off, and the cleverer optimiser adds nothing measurable here" in text
     assert "Validation results only" in text and "What we claimed" not in text
-    assert "A0 30.5" in text and "2026-12-18" in text
+    assert "same day last week 30.5" in text and "2026-12-18" in text
     assert "2026-12-19" not in text  # late: not in the record
     assert "Chronos-2 with weather" not in text  # A3_WX is not in the tables, so not on the page
 

@@ -37,6 +37,10 @@ MODELS = {
     "A1_WX": ("Regression with weather", True),
     "A2_WX_CAL": ("Boosted trees with weather, corrected bands", True),
 }
+LIVE_NAMES = {  # short names for the live table
+    "A0": "same day last week", "A0_EPF": "naive", "A3_NOCOV": "Chronos-2, prices only",
+    "A2_WX": "boosted trees", "A2_WX_CAL": "boosted trees, corrected bands", "A4_WX": "Chronos-3 with weather",
+}
 STRATEGIES = {
     "SP-COP-A4_WX": ("50 price scenarios, Chronos-3 with weather", True),
     "PTO-A4_WX": ("Single forecast, Chronos-3 with weather", True),
@@ -254,7 +258,7 @@ def build(scores: Path, live: Path, test: Path | None = None) -> str:
     live_rows = []
     for _, r in rec.sort_values(["delivery_date", "kind"], ascending=[False, True]).head(30).iterrows() if len(rec) else ():
         t = pd.Timestamp(r["first_gen_time"]).tz_convert(BERLIN)
-        c = ", ".join(f"{m} {v:.1f}" for m, v in r["crps"].items()) or "prices not out yet"
+        c = "; ".join(f"{LIVE_NAMES.get(m, m)} {v:.1f}" for m, v in r["crps"].items()) or "prices not out yet"
         live_rows.append([r["delivery_date"], r["kind"], f"{t:%d %b %H:%M}", f"{float(r['margin_s']) / 3600:.1f} h",
                           f"{r['zones_complete']}/10", c])
     live_html = (table(["Delivery day", "Forecast", "Stamped (Berlin)", "Before deadline", "Zones", "Mean error per model"],
@@ -370,7 +374,7 @@ section{margin-top:56px}section>p,li p{max-width:68ch;margin:0 0 12px}
 .key{width:14px;height:10px;border-radius:2px;background:var(--mute)}.key.on{background:var(--on);margin-left:14px}
 .key.dotkey{width:10px;border-radius:50%}
 .chart{position:relative;margin:8px 0 12px}
-.row{display:grid;grid-template-columns:250px 1fr;gap:14px;align-items:center;min-height:34px}
+.row{display:grid;grid-template-columns:300px 1fr;gap:14px;align-items:center;min-height:34px}
 .lab{font-size:14px;line-height:1.25}.track{position:relative;display:block;height:34px;border-radius:4px;outline-offset:2px}
 .track:focus-visible{outline:2px solid var(--on)}
 .bar{position:absolute;left:0;top:8px;height:18px;border-radius:0 4px 4px 0;background:var(--mute)}
