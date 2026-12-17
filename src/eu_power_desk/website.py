@@ -34,8 +34,9 @@ MODELS = {
     "A2_WX_CAL": ("Boosted trees with weather, corrected bands", True),
 }
 STRATEGIES = {
-    "SP-COP-A2_WX": ("50 price scenarios, weather forecast", True),
-    "PTO-A2_WX": ("Single forecast, weather forecast", True),
+    "SP-COP-A2_WX": ("50 price scenarios, boosted trees with weather", True),
+    "PTO-A2_WX": ("Single forecast, boosted trees with weather", True),
+    "PTO-A4_WX": ("Single forecast, Chronos-3 with weather", True),
     "PTO-A3_NOCOV": ("Single forecast, Chronos-2 without weather", False),
     "PTO-A1": ("Single forecast, regression without weather", False),
     "FCR-MAX": ("Reserve market only, no price forecast", False),
@@ -144,14 +145,15 @@ def build(scores, live) -> str:
     days = d["delivery_date"].nunique()
 
     zone = d.pivot_table(index="zone", columns="model", values="loss", aggfunc="mean")
-    zone = zone.assign(gain=1 - zone["A1_WX"] / zone["A1"]).sort_values("gain", ascending=False)
+    without, with_wx = ("A4_NOCOV", "A4_WX") if "A4_WX" in zone else ("A1", "A1_WX")  # the zone chart's pair
+    zone = zone.assign(gain=1 - zone[with_wx] / zone[without]).sort_values("gain", ascending=False)
     cov = d.groupby(["zone", "model"])[["hits_PI90", "n"]].sum()
     cov = (cov["hits_PI90"] / cov["n"]).unstack()
 
     bat = pd.read_parquet(scores / "stochastic_summary.parquet").set_index("arm")
     diff = pd.read_parquet(scores / "stochastic_differences.parquet").set_index(["a", "b"])
     pf = bat.loc["PF", "eur_per_mw_day"]
-    arms = [a for a in STRATEGIES if a in bat.index]
+    arms = [a for a in STRATEGIES if a in bat.index and (a == "FCR-MAX" or a.split("-")[-1] in crps.index)]
     lead = arms[0]
     wx = diff.loc[("PTO-A2_WX", "PTO-A1")]
     sp = diff.loc[("SP-COP-A2_WX", "PTO-A2_WX")]
@@ -160,8 +162,7 @@ def build(scores, live) -> str:
     main_days = rec[rec["kind"] == "Main"] if len(rec) else rec
     tiles = [
         (f"{100 * (1 - crps[best] / crps[NAIVE]):.0f}%", "lower error than the naive forecast", MODELS[best][0]),
-        (f"{100 * pooled.loc['A2_WX_CAL', 'h90'] / pooled.loc['A2_WX_CAL', 'n']:.1f}%",
-         "of real prices inside the 90% band", "Target: 90%"),
+        (f"{100 * pooled.loc[best, 'h90'] / pooled.loc[best, 'n']:.1f}%", "of real prices inside its 90% band", "Target: 90%"),
         (f"{bat.loc[lead, 'pct_of_pf']:.0f}%", "of the best possible battery profit", "Simulated, every bid accepted"),
         (f"{len(main_days)}", "live forecasts stamped on time", f"Since {main_days['delivery_date'].min()}" if len(main_days)
          else "Not started"),
@@ -173,8 +174,8 @@ def build(scores, live) -> str:
     model_bars = bars([(MODELS[m][0], crps[m], MODELS[m][1],
                         f"{MODELS[m][0]}: {crps[m]:.2f} EUR/MWh, {100 * (1 - crps[m] / crps[NAIVE]):.0f}% below naive")
                        for m in shown], top, ".1f")
-    hi = 5 * -(-zone[["A1", "A1_WX"]].max().max() // 5)
-    zone_chart = dumbbells([(z, r["A1"], r["A1_WX"], f"{z}: {r['A1']:.1f} without weather, {r['A1_WX']:.1f} with weather "
+    hi = 5 * -(-zone[[without, with_wx]].max().max() // 5)
+    zone_chart = dumbbells([(z, r[without], r[with_wx], f"{z}: {r[without]:.1f} without weather, {r[with_wx]:.1f} with weather "
                                                      f"({-100 * r['gain']:+.0f}%)") for z, r in zone.iterrows()],
                            5, hi, list(range(5, int(hi) + 1, 5)), ".0f")
     order = cov["A2_WX"].sort_values().index
@@ -201,6 +202,15 @@ def build(scores, live) -> str:
     sp_ci = f"{sp['ci_lo']:+.1f} to {sp['ci_hi']:+.1f}"
     sp_verdict = ("adds nothing measurable here" if sp["ci_lo"] <= 0 <= sp["ci_hi"] else
                   "pays off" if sp["diff_eur_mw_day"] > 0 else "costs money")
+    second = shown[-2]
+    newest = ""
+    if ("PTO-A2_WX", "PTO-A4_WX") in diff.index:
+        x = diff.loc[("PTO-A2_WX", "PTO-A4_WX")]
+        tie = x["ci_lo"] <= 0 <= x["ci_hi"]
+        newest = (f"<p>The most accurate forecast does not earn {'more' if tie or x['diff_eur_mw_day'] > 0 else 'less'}: with "
+                  f"Chronos-3 the battery makes {bat.loc['PTO-A4_WX', 'eur_per_mw_day']:.0f} EUR, against "
+                  f"{bat.loc['PTO-A2_WX', 'eur_per_mw_day']:.0f} with the boosted trees. At 07:30, when reserve is offered, the "
+                  f"trees already use a weather forecast and Chronos-3 does not yet.</p>") if tie or x["diff_eur_mw_day"] > 0 else ""
     body = f"""
 <p class="draft"><b>Private draft.</b> Validation results only, {first:%d %b %Y} to {last:%d %b %Y} ({days} days). The final
 test on {scoring.TEST[0]:%B} to {scoring.TEST[1]:%B %Y} has not been run.</p>
@@ -210,9 +220,10 @@ price zones, has the forecast timestamped by independent servers before the auct
 10&nbsp;MW battery in Germany trades on the result.</p></header>
 <section class="tiles">{tile_html}</section>
 
-<section><h2>The models that see a weather forecast do best</h2>
+<section><h2>{escape(MODELS[best][0])} is the most accurate</h2>
 <p>Average forecast error over ten zones and {days} days, in EUR/MWh. It scores the whole range of predicted prices, not
-only the middle (CRPS); lower is better.</p>
+only the middle (CRPS); lower is better. The best model is {100 * (1 - crps[best] / crps[second]):.0f}% ahead of the next one
+shown here.</p>
 {legend("Prices only", "With ECMWF weather forecast")}{model_bars}
 {details(["Model", "Error, EUR/MWh", "Below naive", "In 80% band", "In 90% band"],
          [[MODELS[m][0], f"{crps[m]:.2f}", f"{100 * (1 - crps[m] / crps[NAIVE]):.1f}%",
@@ -220,13 +231,13 @@ only the middle (CRPS); lower is better.</p>
           for m in shown])}</section>
 
 <section><h2>How much weather helps depends on the zone</h2>
-<p>The same regression without and with weather, error in EUR/MWh. Weather lowers the error in {gains} of {len(zone)} zones:
-by {100 * zone.loc[z0, 'gain']:.0f}% in {z0}, but only {100 * zone.loc[z1, 'gain']:.0f}% in {z1}.</p>
+<p>{escape(MODELS[with_wx][0].split(" with")[0])} without and with weather, error in EUR/MWh. Weather lowers the error in {gains} of {len(zone)} zones:
+by {100 * zone.loc[z0, 'gain']:.0f}% in {z0}, but {100 * zone.loc[z1, 'gain']:.0f}% in {z1}.</p>
 {legend("Without weather", "With weather", dot=True)}{zone_chart}
 {details(["Zone", "Without", "With", "Change"],
-         [[z, f"{r['A1']:.2f}", f"{r['A1_WX']:.2f}", f"{-100 * r['gain']:+.1f}%"] for z, r in zone.iterrows()])}</section>
+         [[z, f"{r[without]:.2f}", f"{r[with_wx]:.2f}", f"{-100 * r['gain']:+.1f}%"] for z, r in zone.iterrows()])}</section>
 
-<section><h2>The bands had to be corrected before they could be trusted</h2>
+<section><h2>One model's bands had to be corrected before they could be trusted</h2>
 <p>A 90% band should contain the real price 90% of the time. The boosted-tree model was too sure of itself. Each band is now
 widened by the model's own recent errors, using only prices that were already public.</p>
 {legend("Before", "After correction", dot=True)}{cov_chart}
@@ -234,11 +245,11 @@ widened by the model's own recent errors, using only prices that were already pu
 {details(["Zone", "Before", "After"], [[z, f"{100 * cov.loc[z, 'A2_WX']:.1f}%", f"{100 * cov.loc[z, 'A2_WX_CAL']:.1f}%"]
                                        for z in order])}</section>
 
-<section><h2>For the battery, the better forecast pays and the cleverer optimiser does not</h2>
+<section><h2>For the battery, a weather forecast pays and the cleverer optimiser does not</h2>
 <p>Simulated profit of a 10&nbsp;MW / 20&nbsp;MWh battery in Germany, in EUR per MW and day. It sells grid-balancing reserve
-(FCR) and trades in the day-ahead auction. The weather forecast adds {wx['diff_eur_mw_day']:.0f} EUR per MW and day over the
+(FCR) and trades in the day-ahead auction. The boosted trees with weather add {wx['diff_eur_mw_day']:.0f} EUR per MW and day over the
 regression without weather (95% interval {wx['ci_lo']:.0f} to {wx['ci_hi']:.0f}). Planning on 50 price scenarios instead of one
-forecast {sp_verdict} ({sp['diff_eur_mw_day']:+.1f} EUR, interval {sp_ci}).</p>
+forecast {sp_verdict} ({sp['diff_eur_mw_day']:+.1f} EUR, interval {sp_ci}).</p>{newest}
 {legend("No weather forecast", "With weather forecast")}{bat_chart}
 {details(["Strategy", "EUR per MW and day", "Share of maximum"],
          [["Perfect foresight", f"{pf:.1f}", "100%"], *[[STRATEGIES[a][0], f"{bat.loc[a, 'eur_per_mw_day']:.1f}",
