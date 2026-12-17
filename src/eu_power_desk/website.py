@@ -262,7 +262,7 @@ def build(scores: Path, live: Path, test: Path | None = None) -> str:
         live_rows.append([r["delivery_date"], r["kind"], f"{t:%d %b %H:%M}", f"{float(r['margin_s']) / 3600:.1f} h",
                           f"{r['zones_complete']}/10", c])
     live_html = (table(["Delivery day", "Forecast", "Stamped (Berlin)", "Before deadline", "Zones", "Mean error per model"],
-                       live_rows) if live_rows else "<p>No live forecast yet.</p>")
+                       live_rows) if live_rows else "<p>No live forecast yet.</p>").replace('class="scroll"', 'class="scroll live"')
     steps = "".join(f"<li><time>{t}</time><div><b>{escape(h)}</b><p>{escape(x)}</p></div></li>" for t, h, x in DAY)
 
     gains = int((zone["gain"] > 0).sum())
@@ -397,6 +397,7 @@ details{font-size:14px;margin-top:4px}summary{cursor:pointer;color:var(--soft)}s
 .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums;margin-top:8px}
 th{text-align:left;font-weight:600;color:var(--soft)}th,td{padding:7px 14px 7px 0;border-bottom:1px solid var(--line);
 white-space:nowrap}.wrap td{white-space:normal;vertical-align:top}
+.live td{vertical-align:top}.live td:last-child{white-space:normal;min-width:190px}
 .day{list-style:none;margin:16px 0 0;padding:0}.day li{display:grid;grid-template-columns:64px 1fr;gap:14px;padding-bottom:14px}
 .day time{font-variant-numeric:tabular-nums;font-weight:650}.day p{margin:0;color:var(--soft);font-size:15px}
 section ul{padding-left:20px;margin:0;max-width:68ch}section ul li{margin-bottom:8px}
