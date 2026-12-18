@@ -4,7 +4,7 @@
 # push, wait for the Bitcoin proof (uv run python -m eu_power_desk.stamp --upgrade prereg/v1.yaml), then run
 # the test once. The test window stays locked in code until that proof is in a Bitcoin block.
 # Any change after the stamp becomes v2 with a diff and a reason; v1 stays the headline.
-status: DRAFT
+status: FROZEN  # 2026-12-18, after the full rehearsal; nothing below changes after the stamp
 version: 1
 label: pseudo-out-of-sample  # the 2026-03..11 test period has already happened; only the live phase is a true pre-registration
 
@@ -123,6 +123,7 @@ battery:
     validation_eur_per_mw_day: {PF: 240.3, PTO-P: 226.7, SP-COP-P: 225.5, SP-COP-A2_WX: 224.4, PTO-A2_WX: 223.7, PTO-A1_WX: 217.6, SP-COP-A1_WX: 216.3, PTO-A3_NOCOV: 216.2, PTO-A1: 214.7, FCR-MAX: 192.5, DA-COP-P: 78.0, SP-IND-P: 40.7}
     note: SP-COP-P earns slightly less than the deterministic schedule PTO-P (-1.2, CI -2.1 to -0.1). SP-COP stays the arm of H5 and H6, as planned before any result; H5 compares forecasters, not optimisers. PTO-P minus PTO-A1_WX (validation +9.1, CI 5.6 to 13.8) is reported next to it, not as a hypothesis
 
+rehearsal: the same command on the 151 validation days (2026-12-17) reproduced every stored forecast (largest difference 0.002 EUR/MWh) and passed every battery check (0 violations, 1057 solves optimal)
 final_test_code: {file: src/eu_power_desk/final_test.py, commit: 56f3b6e, sha256: d3efac027110c1245cde59cf9be035756c89ebe6c27c705cdc34cf5ed4debc79}
 scoring_code: {file: src/eu_power_desk/scoring.py, commit: cc1a722, sha256: 44b92fe3b075dba967ba75d20b493924588e4971d8904dbe7c654ee99a41bb49}
 price_limits_code: {file: src/eu_power_desk/entsoe.py, commit: 09aedb8, sha256: d523dc0e6d094273fa98974feac2e3e86f62bdcfb9c74b72e43bc8915ea7abac}
